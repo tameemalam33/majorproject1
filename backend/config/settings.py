@@ -34,7 +34,7 @@ def env_bool(name, default):
 
 
 # Local HTTP remains usable. Production defaults to HTTPS and secure cookies.
-DEBUG = env_bool("DJANGO_DEBUG", False)
+DEBUG = env_bool("DJANGO_DEBUG", True)
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-mediqo-local-development-key-change-in-prod")
 if not DEBUG and (
     not os.getenv("DJANGO_SECRET_KEY")
