@@ -1,7 +1,29 @@
 from django.contrib import admin
+from django.contrib import messages
 
 # Register your models here.
-from .models import DoctorAvailability, Appointment
+from .models import AuditLog, DoctorAvailability, Appointment, User
+from .scheduling import SchedulingError, cancel_appointment_as_platform_admin
+
+
+@admin.register(AuditLog)
+class AuditLogAdmin(admin.ModelAdmin):
+    fields = ("created_at", "action", "actor", "actor_role", "organization", "target_model", "target_id")
+    readonly_fields = fields
+    list_display = ("created_at", "action", "actor_role", "target_model", "target_id")
+    list_filter = ("action", "actor_role")
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_active and request.user.role == User.Role.SUPER_ADMIN and super().has_view_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 @admin.register(DoctorAvailability)
 class DoctorAvailabilityAdmin(admin.ModelAdmin):
@@ -35,9 +57,42 @@ class AppointmentAdmin(admin.ModelAdmin):
         "patient_phone",
         "doctor__user__username",
     )
-    readonly_fields = ("created_at", "updated_at")
+    actions = ("cancel_reservations",)
 
-    
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def has_cancel_reservation_permission(self, request):
+        return request.user.is_active and request.user.is_staff and request.user.is_superuser
+
+    @admin.action(description="Cancel selected upcoming appointment reservations", permissions=["cancel_reservation"])
+    def cancel_reservations(self, request, queryset):
+        if not self.has_cancel_reservation_permission(request):
+            return
+        selected = list(queryset.order_by("pk").values_list("pk", flat=True)[:51])
+        if len(selected) > 50:
+            self.message_user(request, "Select up to 50 reservations at a time.", messages.WARNING)
+            return
+        cancelled = 0
+        for appointment_id in selected:
+            try:
+                cancel_appointment_as_platform_admin(appointment_id, request.user, request=request)
+            except SchedulingError:
+                continue
+            cancelled += 1
+        if cancelled:
+            self.message_user(request, f"Cancelled {cancelled} appointment reservations.", messages.SUCCESS)
+        if cancelled < len(selected):
+            self.message_user(
+                request, f"{len(selected) - cancelled} reservations were ineligible for cancellation.", messages.WARNING,
+            )
+
 from .models import (
     User,
     Organization,

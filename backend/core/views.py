@@ -1,20 +1,26 @@
 import logging
 import re
 import os
-from datetime import datetime, timedelta
+from hashlib import sha256
+from tempfile import SpooledTemporaryFile
+from collections.abc import Mapping
+from datetime import datetime
 import secrets
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, transaction
-from django.db.models import Q
+from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db.migrations.executor import MigrationExecutor
+from django.db.models import Avg, Count, F, Prefetch, Q, Subquery
+from django.http import StreamingHttpResponse
+from django.utils.http import content_disposition_header
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
-
-from supabase import create_client
+from supabase_auth.errors import AuthApiError, AuthRetryableError, AuthUnknownError
 
 from decimal import Decimal, InvalidOperation
 from django.core.validators import validate_email
@@ -32,11 +38,75 @@ from .models import (
     DoctorDepartment,
     Prescription,
     CareTask,
+    PatientVitals,
+    ConsultationNote,
+    AuditLog,
+    HealthcareStory,
+    MedicalDocument,
+    DoctorAccessPermission,
+    VaultStorageOperation,
+)
+from .patient_hub_models import AppointmentFeedback
+from .serializers import (
+    PatientVitalsSerializer,
+    ConsultationNoteSerializer,
+    PrescriptionSerializer,
+    AuditLogSerializer,
+    HealthcareStorySerializer,
+    PublicHealthcareStorySerializer,
+    StoryWriteSerializer,
+    StoryModerationSerializer,
+    PublicOrganizationDetailSerializer,
+    OrganizationPublicProfileSerializer,
+    PublicDoctorDetailSerializer,
+    MedicalDocumentSerializer,
+    DoctorAccessPermissionSerializer,
+    ClinicalContextSerializer,
+    VitalsContextSerializer,
+    ConsultationWriteSerializer,
+    PrescriptionWriteSerializer,
+    DoctorAccessGrantWriteSerializer,
+    DocumentWriteSerializer,
+)
+from .vault_services import (
+    FILE_TYPES,
+    validate_medical_file,
+    generate_vault_storage_path,
+    safe_document_name,
+    active_vault_grants,
+    documents_for_grant,
+    get_document_timeline,
+    get_patient_timeline,
+    get_patient_health_summary,
+)
+from .publishing_services import publication_error, visible_healthcare_stories
+from .notifications import notify
+from .supabase_client import create_supabase_client
+from .vault_storage import (
+    RETRY_DELAY, VaultStorageError, mark_storage_failure, open_vault_object,
+    reconcile_storage_operation, upload_vault_object,
+)
+from .vault_upload_diagnostics import active_upload, note_upload_failure, provider_failure, trace_vault_upload, upload_stage
+from .clinical_services import (
+    CARE_APPOINTMENT_STATUSES,
+    log_audit_event,
+    active_clinician_memberships,
+    doctor_appointments_in_active_organizations,
+    doctor_care_appointments,
+    nurse_assigned_tasks,
+    records_in_care_encounters,
+)
+from .platform_access import PlatformPermission, require_platform
+from .notifications import notify
+from .queue_models import InAppNotification
+from .scheduling import (
+    ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, doctor_appointment_data,
+    cancel_locked_appointment, lock_schedule_accounts, organization_zone, require_mutable_appointment, upcoming_filter,
 )
 
 
 def get_supabase_admin_client():
-    return create_client(
+    return create_supabase_client(
         settings.SUPABASE_URL,
         settings.SUPABASE_SECRET_KEY,
     )
@@ -44,21 +114,81 @@ def get_supabase_admin_client():
 logger = logging.getLogger(__name__)
 User = get_user_model()
 
+_supabase_client = None
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def health_ready(request):
+    """Return generic readiness only when the database schema is current."""
+    try:
+        executor = MigrationExecutor(connection)
+        pending = executor.migration_plan(executor.loader.graph.leaf_nodes())
+    except DatabaseError:
+        return Response({"status": "unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    if pending:
+        return Response({"status": "unavailable"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    return Response({"status": "ready"}, status=status.HTTP_200_OK)
+
+
+def get_supabase_client():
+    """
+    Singleton Supabase client for token validation.
+    Reuses the HTTP connection pool across incoming requests.
+    """
+    global _supabase_client
+    if _supabase_client is None:
+        supabase_url = getattr(settings, "SUPABASE_URL", "")
+        supabase_key = getattr(settings, "SUPABASE_PUBLISHABLE_KEY", "")
+
+        if not supabase_url or not supabase_key:
+            raise RuntimeError(
+                "Supabase environment variables are not configured."
+            )
+        _supabase_client = create_supabase_client(supabase_url, supabase_key)
+    return _supabase_client
+
+
+class AuthenticationUnavailable(Exception):
+    """Supabase could not confirm whether the bearer session is active."""
+
+    def __init__(self, reason="provider_unavailable"):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def authentication_unavailable():
+    return Response(
+        {"error": "Authentication is temporarily unavailable. Please try again."},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
 
 def get_supabase_user(access_token):
     """
     Validate the Supabase access token and return the authenticated user.
+    Rejects missing, empty, or dummy tokens immediately before contacting Supabase.
     """
-    supabase_url = getattr(settings, "SUPABASE_URL", "")
-    supabase_key = getattr(settings, "SUPABASE_PUBLISHABLE_KEY", "")
+    if not access_token or str(access_token).strip() in ("", "null", "undefined"):
+        return None
 
-    if not supabase_url or not supabase_key:
-        raise RuntimeError(
-            "Supabase environment variables are not configured."
-        )
-
-    client = create_client(supabase_url, supabase_key)
-    response = client.auth.get_user(access_token)
+    client = get_supabase_client()
+    try:
+        response = client.auth.get_user(str(access_token).strip())
+    except (AuthRetryableError, AuthUnknownError) as error:
+        upstream_status = getattr(error, "status", None)
+        if not upstream_status:
+            upstream_status = getattr(getattr(error.__cause__, "response", None), "status_code", None)
+        reason = provider_failure(error.__cause__, upstream_status)
+        if reason == "invalid_response" and isinstance(error, AuthRetryableError):
+            reason = "provider_unavailable"
+        raise AuthenticationUnavailable(reason) from None
+    except AuthApiError as error:
+        if error.status == 429 or error.status >= 500:
+            raise AuthenticationUnavailable(provider_failure(error, error.status)) from None
+        if error.status in (400, 401, 403, 404):
+            return None
+        raise
 
     if not response or not response.user:
         return None
@@ -95,6 +225,9 @@ def sync_profile(request):
     try:
         auth_user = get_supabase_user(access_token)
 
+    except AuthenticationUnavailable:
+        return authentication_unavailable()
+
     except RuntimeError:
         logger.exception("Supabase configuration error.")
 
@@ -104,10 +237,7 @@ def sync_profile(request):
         )
 
     except Exception:
-        logger.warning(
-            "Supabase access-token validation failed.",
-            exc_info=True,
-        )
+        logger.warning("Supabase access-token validation failed.")
 
         return Response(
             {"error": "Invalid or expired access token."},
@@ -140,15 +270,37 @@ def sync_profile(request):
         with transaction.atomic():
 
             # First, find the user by Supabase UID
-            user = User.objects.filter(
+            user = User.objects.select_for_update().filter(
                 supabase_uid=supabase_uid
             ).first()
 
             # If not found, try matching by email
             if user is None:
-                user = User.objects.filter(
-                    email__iexact=email
-                ).first()
+                email_matches = list(
+                    User.objects.select_for_update().filter(email__iexact=email).order_by("pk")[:2]
+                )
+                if len(email_matches) > 1:
+                    return Response(
+                        {"error": "This email could not be linked to a Mediqo account."},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                if email_matches:
+                    user = email_matches[0]
+                    if user.supabase_uid is not None and str(user.supabase_uid) != supabase_uid:
+                        return Response(
+                            {"error": "This email could not be linked to a Mediqo account."},
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+            if user is not None and not user.is_active:
+                return Response(
+                    {"error": "This Mediqo account is inactive."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            # Django owns editable patient and clinician details after account linking.
+            editable_roles = (User.Role.PATIENT, User.Role.DOCTOR, User.Role.NURSE)
+            initialize_profile = user is None or user.supabase_uid is None or user.role not in editable_roles
 
             # Create a new Django user if necessary
             if user is None:
@@ -173,11 +325,11 @@ def sync_profile(request):
             user.email = email
 
             # Update name when supplied
-            if full_name:
+            if initialize_profile and full_name:
                 user.first_name = full_name[:150]
 
             # Update phone number when supplied
-            if phone_number:
+            if initialize_profile and phone_number:
                 user.phone_number = phone_number[:20]
 
             user.save()
@@ -205,7 +357,43 @@ def sync_profile(request):
             status=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    # 5. Return the synchronized profile
+    # 5. Fetch user's organization memberships
+    memberships = (
+        OrganizationMembership.objects.filter(
+            user=user,
+            is_active=True,
+        )
+        .select_related("organization")
+        .order_by("organization__name")
+    )
+
+    memberships = list(memberships)
+    departments_by_org = {}
+    if memberships and user.role == User.Role.DOCTOR and hasattr(user, "doctor_profile"):
+        department_rows = DoctorDepartment.objects.filter(
+            doctor=user.doctor_profile, organization_id__in=[member.organization_id for member in memberships],
+        ).values_list("organization_id", "department__name")
+        for organization_id, department in department_rows:
+            departments_by_org.setdefault(organization_id, []).append(department)
+
+    org_list = []
+    for m in memberships:
+        org = m.organization
+        org_list.append({
+            "id": org.id,
+            "name": org.name,
+            "type": org.organization_type,
+            "city": org.city,
+            "state": org.state,
+            "role": m.role,
+            "verification_status": org.verification_status,
+            "is_active": m.is_active,
+            "departments": departments_by_org.get(org.pk, []),
+        })
+
+    # 6. Return the synchronized profile
+    from .platform_access import platform_permissions
+
     return Response(
         {
             "id": user.id,
@@ -214,6 +402,8 @@ def sync_profile(request):
             "full_name": user.get_full_name(),
             "phone_number": user.phone_number,
             "role": user.role,
+            "platform_permissions": platform_permissions(user),
+            "organizations": org_list,
         },
         status=status.HTTP_200_OK,
     )
@@ -231,14 +421,21 @@ def public_doctors(request):
         .filter(
             is_verified=True,
             user__role="DOCTOR",
+            user__is_active=True,
             user__organization_memberships__is_active=True,
             user__organization_memberships__role="DOCTOR",
             user__organization_memberships__organization__verification_status="APPROVED",
         )
         .select_related("user")
-        .prefetch_related(
-            "user__organization_memberships__organization"
-        )
+        .prefetch_related(Prefetch(
+            "user__organization_memberships",
+            queryset=OrganizationMembership.objects.filter(
+                is_active=True,
+                role="DOCTOR",
+                organization__verification_status="APPROVED",
+            ).select_related("organization"),
+            to_attr="public_doctor_memberships",
+        ))
         .distinct()
     )
 
@@ -251,6 +448,8 @@ def public_doctors(request):
             | Q(user__last_name__icontains=search)
             | Q(user__username__icontains=search)
             | Q(specialization__icontains=search)
+            | Q(user__organization_memberships__organization__address_line__icontains=search)
+            | Q(user__organization_memberships__organization__postal_code__icontains=search)
         )
 
     # Filter by specialization
@@ -268,8 +467,10 @@ def public_doctors(request):
 
     if city:
         doctors = doctors.filter(
-            user__organization_memberships__organization__city__icontains=city
-        )
+            Q(user__organization_memberships__organization__city__icontains=city)
+            | Q(user__organization_memberships__organization__address_line__icontains=city)
+            | Q(user__organization_memberships__organization__postal_code__icontains=city)
+        ).distinct()
 
     # Filter by minimum consultation fee
     min_fee = request.query_params.get("min_fee")
@@ -300,23 +501,30 @@ def public_doctors(request):
             )
 
     results = []
+    doctor_ids = [doctor.pk for doctor in doctors]
+    rating_rows = AppointmentFeedback.objects.filter(
+        appointment__doctor_id__in=doctor_ids, appointment__status=Appointment.Status.COMPLETED,
+    ).values("appointment__doctor_id").annotate(
+        review_count=Count("pk"), service_average=Avg("service_rating"),
+        waiting_average=Avg("waiting_rating"), professionalism_average=Avg("professionalism_rating"),
+    )
+    rating_by_doctor = {}
+    total_reviews = 0
+    total_rating_sum = 0.0
+    for row in rating_rows:
+        average = sum(float(row[key]) for key in ("service_average", "waiting_average", "professionalism_average")) / 3
+        count = int(row["review_count"])
+        rating_by_doctor[row["appointment__doctor_id"]] = {"count": count, "average": average}
+        total_reviews += count
+        total_rating_sum += average * count
+    prior_average = total_rating_sum / total_reviews if total_reviews else 0
 
     for doctor in doctors:
         user = doctor.user
 
-        memberships = (
-            user.organization_memberships
-            .filter(
-                is_active=True,
-                role="DOCTOR",
-                organization__verification_status="APPROVED",
-            )
-            .select_related("organization")
-        )
-
         organizations = []
 
-        for membership in memberships:
+        for membership in user.public_doctor_memberships:
             organization = membership.organization
 
             organizations.append({
@@ -325,6 +533,10 @@ def public_doctors(request):
                 "type": organization.organization_type,
                 "city": organization.city,
                 "state": organization.state,
+                "address": organization.address_line,
+                "postal_code": organization.postal_code,
+                "latitude": str(organization.latitude) if organization.latitude is not None else None,
+                "longitude": str(organization.longitude) if organization.longitude is not None else None,
             })
 
         results.append({
@@ -335,8 +547,20 @@ def public_doctors(request):
             "experience_years": doctor.experience_years,
             "consultation_fee": str(doctor.consultation_fee),
             "bio": doctor.bio,
+            "profile_picture_url": doctor.profile_picture_url,
             "organizations": organizations,
+            "rating_average": round(rating_by_doctor.get(doctor.pk, {}).get("average", 0), 1)
+                if rating_by_doctor.get(doctor.pk) else None,
+            "rating_count": rating_by_doctor.get(doctor.pk, {}).get("count", 0),
+            "rating_score": round(
+                (rating_by_doctor[doctor.pk]["count"] * rating_by_doctor[doctor.pk]["average"] + 5 * prior_average)
+                / (rating_by_doctor[doctor.pk]["count"] + 5), 3,
+            ) if rating_by_doctor.get(doctor.pk) else None,
         })
+
+    if request.query_params.get("sort") == "top-rated":
+        results.sort(key=lambda row: (row["rating_score"] is not None, row["rating_score"] or 0,
+                                      row["rating_count"], row["name"].casefold()), reverse=True)
 
     return Response({
         "count": len(results),
@@ -356,7 +580,21 @@ def public_hospitals(request):
         .filter(
             verification_status="APPROVED"
         )
-        .prefetch_related("departments")
+        .prefetch_related(Prefetch(
+            "departments",
+            queryset=Department.objects.filter(is_active=True),
+            to_attr="public_departments",
+        ))
+        .annotate(public_doctor_count=Count(
+            "memberships",
+            filter=Q(
+                memberships__role="DOCTOR",
+                memberships__is_active=True,
+                memberships__user__role="DOCTOR",
+                memberships__user__is_active=True,
+                memberships__user__doctor_profile__is_verified=True,
+            ),
+        ))
         .order_by("name")
     )
 
@@ -368,6 +606,8 @@ def public_hospitals(request):
             Q(name__icontains=search)
             | Q(city__icontains=search)
             | Q(state__icontains=search)
+            | Q(address_line__icontains=search)
+            | Q(postal_code__icontains=search)
         )
 
     # Filter by city
@@ -375,7 +615,7 @@ def public_hospitals(request):
 
     if city:
         organizations = organizations.filter(
-            city__icontains=city
+            Q(city__icontains=city) | Q(address_line__icontains=city) | Q(postal_code__icontains=city)
         )
 
     # Filter by organization type
@@ -397,18 +637,6 @@ def public_hospitals(request):
     results = []
 
     for organization in organizations:
-        departments = organization.departments.filter(
-            is_active=True
-        )
-
-        doctor_count = OrganizationMembership.objects.filter(
-            organization=organization,
-            role="DOCTOR",
-            is_active=True,
-            user__role="DOCTOR",
-            user__doctor_profile__is_verified=True,
-        ).count()
-
         results.append({
             "id": organization.id,
             "name": organization.name,
@@ -429,9 +657,9 @@ def public_hospitals(request):
             ),
             "departments": [
                 department.name
-                for department in departments
+                for department in organization.public_departments
             ],
-            "doctor_count": doctor_count,
+            "doctor_count": organization.public_doctor_count,
         })
 
     return Response({
@@ -442,468 +670,6 @@ def public_hospitals(request):
 
 
 
-@api_view(["GET"])
-@permission_classes([AllowAny])
-def doctor_available_slots(request):
-    doctor_id = request.query_params.get("doctor_id")
-    organization_id = request.query_params.get("organization_id")
-    date_value = request.query_params.get("date")
-
-    if not all([doctor_id, organization_id, date_value]):
-        return Response(
-            {"error": "doctor_id, organization_id and date are required."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        selected_date = datetime.strptime(
-            date_value, "%Y-%m-%d"
-        ).date()
-        doctor_id = int(doctor_id)
-        organization_id = int(organization_id)
-    except (ValueError, TypeError):
-        return Response(
-            {"error": "Invalid doctor, organization or date."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if selected_date < timezone.localdate():
-        return Response(
-            {"error": "Past dates are not allowed."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        doctor = DoctorProfile.objects.get(
-            id=doctor_id,
-            is_verified=True,
-            user__role="DOCTOR",
-        )
-
-        organization = Organization.objects.get(
-            id=organization_id,
-            verification_status=Organization.VerificationStatus.APPROVED,
-        )
-
-    except (DoctorProfile.DoesNotExist, Organization.DoesNotExist):
-        return Response(
-            {"error": "Doctor or organization not found."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    membership_exists = OrganizationMembership.objects.filter(
-        user=doctor.user,
-        organization=organization,
-        role=OrganizationMembership.MembershipRole.DOCTOR,
-        is_active=True,
-    ).exists()
-
-    if not membership_exists:
-        return Response(
-            {"error": "Doctor is not associated with this organization."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    schedules = DoctorAvailability.objects.filter(
-        doctor=doctor,
-        organization=organization,
-        weekday=selected_date.weekday(),
-        is_active=True,
-    ).order_by("start_time")
-
-    booked_appointments = Appointment.objects.filter(
-        doctor=doctor,
-        appointment_date=selected_date,
-        status__in=[
-            Appointment.Status.PENDING,
-            Appointment.Status.CONFIRMED,
-        ],
-    )
-
-    booked_intervals = list(
-        booked_appointments.values_list("start_time", "end_time")
-    )
-
-    slots = []
-
-    current_time = timezone.localtime().time().replace(tzinfo=None)
-    today = timezone.localdate()
-
-    for schedule in schedules:
-        slot_start = datetime.combine(
-            selected_date, schedule.start_time
-        )
-        schedule_end = datetime.combine(
-            selected_date, schedule.end_time
-        )
-
-        duration = timedelta(
-            minutes=schedule.slot_duration_minutes
-        )
-
-        while slot_start + duration <= schedule_end:
-            slot_end = slot_start + duration
-
-            start_time = slot_start.time()
-            end_time = slot_end.time()
-
-            is_booked = any(
-                booked_start < end_time and booked_end > start_time
-                for booked_start, booked_end in booked_intervals
-            )
-
-            is_past = (
-                selected_date == today
-                and start_time <= current_time
-            )
-
-            if is_booked:
-                slot_status = "BOOKED"
-            elif is_past:
-                slot_status = "PAST"
-            else:
-                slot_status = "AVAILABLE"
-
-            slots.append({
-                "start_time": start_time.strftime("%H:%M"),
-                "end_time": end_time.strftime("%H:%M"),
-                "status": slot_status,
-                "is_available": slot_status == "AVAILABLE",
-            })
-
-            slot_start = slot_end
-
-    available_slots = [
-        slot for slot in slots
-        if slot["status"] == "AVAILABLE"
-    ]
-
-    return Response(
-        {
-            "doctor_id": doctor.id,
-            "doctor_name": (
-                doctor.user.get_full_name()
-                or doctor.user.username
-            ),
-            "organization_id": organization.id,
-            "organization_name": organization.name,
-            "date": str(selected_date),
-            "consultation_duration": (
-                schedules.first().slot_duration_minutes
-                if schedules.exists()
-                else None
-            ),
-            "total_slots": len(slots),
-            "available_count": len(available_slots),
-            "booked_count": sum(
-                1 for slot in slots
-                if slot["status"] == "BOOKED"
-            ),
-            "slots": slots,
-            "available_slots": available_slots,
-        },
-        status=status.HTTP_200_OK,
-    )
-
-
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-def book_appointment(request):
-    """
-    Create a pending appointment using a verified Supabase session.
-    """
-
-    # 1. Authenticate the patient through Supabase.
-    auth_header = request.headers.get("Authorization", "")
-
-    if not auth_header.startswith("Bearer "):
-        return Response(
-            {"error": "Authentication required. Please log in."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    access_token = auth_header.split(" ", 1)[1].strip()
-
-    try:
-        auth_user = get_supabase_user(access_token)
-    except Exception:
-        logger.warning("Booking authentication failed.", exc_info=True)
-        return Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if auth_user is None:
-        return Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    # 2. Find the corresponding Django user.
-    User = get_user_model()
-
-    patient = User.objects.filter(
-        supabase_uid=auth_user.id
-    ).first()
-
-    if patient is None:
-        return Response(
-            {"error": "Patient profile not found. Please sync your profile first."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    if patient.role != User.Role.PATIENT:
-        return Response(
-            {"error": "Only patient accounts can book appointments."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    # 3. Read booking details.
-    data = request.data
-
-    required_fields = [
-        "doctor_id",
-        "organization_id",
-        "appointment_date",
-        "start_time",
-        "visit_type",
-        "patient_name",
-        "patient_age",
-        "patient_gender",
-        "patient_phone",
-        "reason_for_visit",
-    ]
-
-    missing_fields = [
-        field for field in required_fields
-        if data.get(field) is None or str(data.get(field)).strip() == ""
-    ]
-
-    if missing_fields:
-        return Response(
-            {
-                "error": "Please provide all required booking details.",
-                "missing_fields": missing_fields,
-            },
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    # 4. Validate date and time.
-    try:
-        appointment_date = datetime.strptime(
-            str(data["appointment_date"]), "%Y-%m-%d"
-        ).date()
-
-        start_time = datetime.strptime(
-            str(data["start_time"]), "%H:%M"
-        ).time()
-
-        patient_age = int(data["patient_age"])
-
-        if not 0 <= patient_age <= 120:
-            raise ValueError
-
-    except (ValueError, TypeError):
-        return Response(
-            {"error": "Invalid date, time or patient age."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if appointment_date < timezone.localdate():
-        return Response(
-            {"error": "Appointments cannot be booked for past dates."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if (
-        appointment_date == timezone.localdate()
-        and start_time <= timezone.localtime().time().replace(tzinfo=None)
-    ):
-        return Response(
-            {"error": "This appointment time has already passed."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    visit_type = str(data["visit_type"]).upper()
-
-    if visit_type not in Appointment.VisitType.values:
-        return Response(
-            {"error": "Visit type must be HOSPITAL or HOME."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    home_address = str(data.get("home_address") or "").strip()
-
-    if visit_type == Appointment.VisitType.HOME and not home_address:
-        return Response(
-            {"error": "Home address is required for a home visit."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    # 5. Validate doctor and organization.
-    try:
-        doctor_id = int(data["doctor_id"])
-        organization_id = int(data["organization_id"])
-
-        doctor = DoctorProfile.objects.get(
-            id=doctor_id,
-            is_verified=True,
-            user__role=User.Role.DOCTOR,
-        )
-
-        organization = Organization.objects.get(
-            id=organization_id,
-            verification_status=Organization.VerificationStatus.APPROVED,
-        )
-
-    except (ValueError, TypeError):
-        return Response(
-            {"error": "Doctor or organization ID must be valid numbers."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    except (DoctorProfile.DoesNotExist, Organization.DoesNotExist):
-        return Response(
-            {"error": "Verified doctor or approved organization not found."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    # 6. Check doctor membership and schedule.
-    membership_exists = OrganizationMembership.objects.filter(
-        user=doctor.user,
-        organization=organization,
-        role=OrganizationMembership.MembershipRole.DOCTOR,
-        is_active=True,
-    ).exists()
-
-    if not membership_exists:
-        return Response(
-            {"error": "Doctor is not associated with this organization."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    # Lock the doctor row so simultaneous bookings for this doctor
-    # are serialized on databases that support select_for_update().
-    try:
-        with transaction.atomic():
-
-            DoctorProfile.objects.select_for_update().get(
-                id=doctor.id
-            )
-
-            schedules = DoctorAvailability.objects.filter(
-                doctor=doctor,
-                organization=organization,
-                weekday=appointment_date.weekday(),
-                is_active=True,
-            )
-
-            matching_schedule = None
-            appointment_end = None
-
-            for schedule in schedules:
-                duration = schedule.slot_duration_minutes
-
-                start_minutes = (
-                    start_time.hour * 60 + start_time.minute
-                )
-                schedule_start_minutes = (
-                    schedule.start_time.hour * 60
-                    + schedule.start_time.minute
-                )
-
-                if start_minutes < schedule_start_minutes:
-                    continue
-
-                if (
-                    (start_minutes - schedule_start_minutes) % duration
-                    != 0
-                ):
-                    continue
-
-                proposed_end = (
-                    datetime.combine(appointment_date, start_time)
-                    + timedelta(minutes=duration)
-                ).time()
-
-                if (
-                    start_time >= schedule.start_time
-                    and proposed_end <= schedule.end_time
-                ):
-                    matching_schedule = schedule
-                    appointment_end = proposed_end
-                    break
-
-            if matching_schedule is None:
-                return Response(
-                    {"error": "The selected time is not in the doctor's available schedule."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
-            # Check overlaps across all organizations for this doctor.
-            overlapping = Appointment.objects.filter(
-                doctor=doctor,
-                appointment_date=appointment_date,
-                start_time__lt=appointment_end,
-                end_time__gt=start_time,
-                status__in=[
-                    Appointment.Status.PENDING,
-                    Appointment.Status.CONFIRMED,
-                ],
-            ).exists()
-
-            if overlapping:
-                return Response(
-                    {"error": "This time slot is already booked. Please select another slot."},
-                    status=status.HTTP_409_CONFLICT,
-                )
-
-            # 7. Create the pending appointment.
-            appointment = Appointment.objects.create(
-                patient=patient,
-                doctor=doctor,
-                organization=organization,
-                appointment_date=appointment_date,
-                start_time=start_time,
-                end_time=appointment_end,
-                visit_type=visit_type,
-                patient_name=str(data["patient_name"]).strip(),
-                patient_age=patient_age,
-                patient_gender=str(data["patient_gender"]).strip(),
-                patient_phone=str(data["patient_phone"]).strip(),
-                existing_conditions=str(
-                    data.get("existing_conditions") or ""
-                ).strip(),
-                reason_for_visit=str(
-                    data["reason_for_visit"]
-                ).strip(),
-                home_address=home_address if visit_type == "HOME" else "",
-                status=Appointment.Status.PENDING,
-            )
-
-    except IntegrityError:
-        return Response(
-            {"error": "This appointment slot was just booked. Please select another time."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    return Response(
-        {
-            "message": "Appointment request submitted successfully. Waiting for doctor approval.",
-            "appointment": {
-                "id": appointment.id,
-                "doctor": doctor.user.get_full_name(),
-                "organization": organization.name,
-                "date": str(appointment.appointment_date),
-                "start_time": appointment.start_time.strftime("%H:%M"),
-                "end_time": appointment.end_time.strftime("%H:%M"),
-                "visit_type": appointment.visit_type,
-                "status": appointment.status,
-            },
-        },
-        status=status.HTTP_201_CREATED,
-    )
 #superadmin function
 
 def get_authenticated_superadmin(request):
@@ -929,8 +695,10 @@ def get_authenticated_superadmin(request):
 
     try:
         auth_user = get_supabase_user(access_token)
+    except AuthenticationUnavailable:
+        return None, authentication_unavailable()
     except Exception:
-        logger.warning("Super Admin authentication failed.", exc_info=True)
+        logger.warning("Super Admin authentication failed.")
         return None, Response(
             {"error": "Invalid or expired login session."},
             status=status.HTTP_401_UNAUTHORIZED,
@@ -977,27 +745,28 @@ def organization_dashboard_overview(request, organization_id):
 
     organization = membership.organization
 
-    departments = Department.objects.filter(
+    staff = OrganizationMembership.objects.filter(
         organization=organization,
         is_active=True,
+        user__is_active=True,
+    ).aggregate(
+        total_doctors=Count("id", filter=Q(role=User.Role.DOCTOR, user__role=User.Role.DOCTOR, user__doctor_profile__isnull=False)),
+        total_nurses=Count("id", filter=Q(role=User.Role.NURSE, user__role=User.Role.NURSE, user__nurse_profile__isnull=False)),
     )
 
-    doctor_memberships = OrganizationMembership.objects.filter(
-        organization=organization,
-        role=OrganizationMembership.MembershipRole.DOCTOR,
-        is_active=True,
-        user__role=User.Role.DOCTOR,
+    appointments = Appointment.objects.filter(organization=organization).aggregate(
+        total_appointments=Count("id"),
+        **{
+            f"{value.lower()}_appointments": Count("id", filter=Q(status=value))
+            for value in Appointment.Status.values
+        },
     )
-
-    nurse_memberships = OrganizationMembership.objects.filter(
-        organization=organization,
-        role=OrganizationMembership.MembershipRole.NURSE,
-        is_active=True,
-        user__role=User.Role.NURSE,
-    )
-
-    appointments = Appointment.objects.filter(
-        organization=organization,
+    stories = HealthcareStory.objects.filter(organization=organization)
+    publishing = stories.aggregate(
+        drafts=Count("id", filter=Q(status=HealthcareStory.Status.DRAFT)),
+        in_review=Count("id", filter=Q(status=HealthcareStory.Status.PENDING_REVIEW)),
+        rejected=Count("id", filter=Q(status=HealthcareStory.Status.REJECTED)),
+        published=Count("id", filter=Q(pk__in=visible_healthcare_stories(stories).order_by().values("pk"))),
     )
 
     return Response(
@@ -1015,26 +784,11 @@ def organization_dashboard_overview(request, organization_id):
                 "verification_status": organization.verification_status,
             },
             "statistics": {
-                "total_departments": departments.count(),
-                "total_doctors": doctor_memberships.count(),
-                "total_nurses": nurse_memberships.count(),
-                "total_appointments": appointments.count(),
-                "pending_appointments": appointments.filter(
-                    status=Appointment.Status.PENDING
-                ).count(),
-                "confirmed_appointments": appointments.filter(
-                    status=Appointment.Status.CONFIRMED
-                ).count(),
-                "completed_appointments": appointments.filter(
-                    status=Appointment.Status.COMPLETED
-                ).count(),
-                "cancelled_appointments": appointments.filter(
-                    status=Appointment.Status.CANCELLED
-                ).count(),
-                "rejected_appointments": appointments.filter(
-                    status=Appointment.Status.REJECTED
-                ).count(),
+                "total_departments": organization.departments.filter(is_active=True).count(),
+                **staff,
+                **appointments,
             },
+            "publishing": publishing,
         },
         status=status.HTTP_200_OK,
     )
@@ -1066,11 +820,10 @@ def get_authenticated_organization_admin(request, organization_id):
 
     try:
         auth_user = get_supabase_user(access_token)
+    except AuthenticationUnavailable:
+        return None, None, authentication_unavailable()
     except Exception:
-        logger.warning(
-            "Organization Admin authentication failed.",
-            exc_info=True,
-        )
+        logger.warning("Organization Admin authentication failed.")
         return None, None, Response(
             {"error": "Invalid or expired login session."},
             status=status.HTTP_401_UNAUTHORIZED,
@@ -1094,23 +847,87 @@ def get_authenticated_organization_admin(request, organization_id):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    membership = OrganizationMembership.objects.filter(
+    try:
+        org_id_int = int(organization_id)
+    except (ValueError, TypeError):
+        return None, None, Response(
+            {"error": "Invalid organization ID."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    membership_any = OrganizationMembership.objects.filter(
         user=user,
-        organization_id=organization_id,
+        organization_id=org_id_int,
         role=OrganizationMembership.MembershipRole.ORGANIZATION_ADMIN,
-        is_active=True,
-        organization__verification_status=(
-            Organization.VerificationStatus.APPROVED
-        ),
     ).select_related("organization").first()
 
-    if membership is None:
+    if membership_any is None:
         return None, None, Response(
             {"error": "You do not have access to this organization."},
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    return user, membership, None
+    if not membership_any.is_active:
+        return None, None, Response(
+            {"error": "Your administrator membership in this organization is inactive."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    org = membership_any.organization
+    if org.verification_status == Organization.VerificationStatus.PENDING:
+        return None, None, Response(
+            {"error": "This organization is pending Super Admin review. Operational features are not available yet."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    if org.verification_status == Organization.VerificationStatus.REJECTED:
+        return None, None, Response(
+            {"error": "This organization application was rejected."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    if org.verification_status == Organization.VerificationStatus.SUSPENDED:
+        return None, None, Response(
+            {"error": "This organization is currently suspended. Operational features are disabled."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    if org.verification_status != Organization.VerificationStatus.APPROVED:
+        return None, None, Response(
+            {"error": "This organization is not approved for operations."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    return user, membership_any, None
+
+
+@api_view(["GET", "PATCH"])
+@never_cache
+def organization_public_profile(request, organization_id):
+    _, membership, error = get_authenticated_organization_admin(request, organization_id)
+    if error is not None:
+        return error
+    if request.method == "GET":
+        return Response(OrganizationPublicProfileSerializer(membership.organization).data)
+
+    with transaction.atomic():
+        organization = Organization.objects.select_for_update().get(pk=membership.organization_id)
+        if organization.verification_status != Organization.VerificationStatus.APPROVED:
+            return Response({"error": "Only approved organizations may update a public profile."}, status=403)
+        payload = OrganizationPublicProfileSerializer(organization, data=request.data, partial=True)
+        if not payload.is_valid():
+            return invalid_clinical_payload(payload)
+        fields = payload.validated_data
+        if not fields or set(request.data) != set(fields):
+            return Response({"error": "Provide supported public profile fields only."}, status=400)
+        if any(abs(fields[key]) > limit for key, limit in (("latitude", 90), ("longitude", 180))
+               if fields.get(key) is not None):
+            return Response({"error": "Enter valid latitude and longitude coordinates."}, status=400)
+        for field, value in fields.items():
+            setattr(organization, field, value)
+        organization.save(update_fields=[*fields, "updated_at"])
+
+    return Response(OrganizationPublicProfileSerializer(organization).data)
 
 
 
@@ -1305,68 +1122,68 @@ def organization_department_detail(
 # DOCTOR DASHBOARD - APPOINTMENT MANAGEMENT
 # ==========================================
 
-def get_authenticated_doctor(request):
-    """
-    Authenticate the doctor using the Supabase access token.
-    Returns (doctor_profile, error_response).
-    """
-
+def get_active_local_user(request, role=None):
+    """Resolve a Supabase bearer token to an active local account by UID."""
     auth_header = request.headers.get("Authorization", "")
-
-    if not auth_header.startswith("Bearer "):
+    scheme, _, token = auth_header.partition(" ")
+    if scheme != "Bearer" or not token.strip():
         return None, Response(
-            {"error": "Authentication required."},
-            status=status.HTTP_401_UNAUTHORIZED,
+            {"error": "Authentication required."}, status=status.HTTP_401_UNAUTHORIZED
         )
-
-    access_token = auth_header.split(" ", 1)[1].strip()
-
-    if not access_token:
-        return None, Response(
-            {"error": "Missing access token."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
     try:
-        auth_user = get_supabase_user(access_token)
+        auth_user = get_supabase_user(token.strip())
+    except AuthenticationUnavailable as error:
+        note_upload_failure("auth", error.reason)
+        return None, authentication_unavailable()
     except Exception:
-        logger.warning("Doctor authentication failed.", exc_info=True)
+        logger.warning("Supabase authentication failed.")
+        if active_upload.get() is not None:
+            note_upload_failure("auth", "application_error")
+            return None, authentication_unavailable()
+        auth_user = None
+    if auth_user is None or not auth_user.id:
         return None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
+            {"error": "Invalid or expired login session."}, status=status.HTTP_401_UNAUTHORIZED
         )
 
-    if auth_user is None:
-        return None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    user = User.objects.filter(
-        supabase_uid=auth_user.id,
-        role=User.Role.DOCTOR,
-    ).first()
-
+    users = User.objects.filter(supabase_uid=auth_user.id, is_active=True)
+    if role is not None:
+        users = users.filter(role=role)
+    with upload_stage("account_lookup"):
+        user = users.first()
     if user is None:
         return None, Response(
-            {"error": "Doctor account not found."},
+            {"error": "Access denied: active account with the required role not found."},
             status=status.HTTP_403_FORBIDDEN,
         )
+    return user, None
 
-    try:
-        doctor = DoctorProfile.objects.get(
-            user=user,
-            is_verified=True,
-        )
-    except DoctorProfile.DoesNotExist:
+
+def get_authenticated_doctor(request):
+    user, error_response = get_active_local_user(request, User.Role.DOCTOR)
+    if error_response:
+        return None, error_response
+    doctor = DoctorProfile.objects.select_related("user").filter(user=user, is_verified=True).first()
+    if doctor is None:
         return None, Response(
             {"error": "Verified doctor profile not found."},
             status=status.HTTP_403_FORBIDDEN,
         )
-
     return doctor, None
 
 
+def clinician_organization(request):
+    """Optional workspace context. Each caller still applies its own authorized queryset."""
+    fields = request.query_params if request.method == "GET" else request.data
+    if not isinstance(fields, Mapping) or "organization_id" not in fields:
+        return None, None
+    context = ClinicalContextSerializer(data={"organization_id": fields.get("organization_id")})
+    if not context.is_valid():
+        return None, invalid_clinical_payload(context)
+    return context.validated_data["organization_id"], None
+
+
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def doctor_appointments(request):
@@ -1381,11 +1198,15 @@ def doctor_appointments(request):
         return error_response
 
     appointments = (
-        Appointment.objects
-        .filter(doctor=doctor)
-        .select_related("patient", "organization")
+        doctor_appointments_in_active_organizations(doctor)
+        .select_related("organization")
         .order_by("appointment_date", "start_time")
     )
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
 
     status_filter = request.query_params.get("status", "").upper().strip()
 
@@ -1398,37 +1219,7 @@ def doctor_appointments(request):
 
         appointments = appointments.filter(status=status_filter)
 
-    results = []
-
-    for appointment in appointments:
-        results.append({
-            "id": appointment.id,
-            "patient": {
-                "id": appointment.patient_id,
-                "name": appointment.patient_name,
-                "age": appointment.patient_age,
-                "gender": appointment.patient_gender,
-                "phone": appointment.patient_phone,
-            },
-            "organization": {
-                "id": appointment.organization_id,
-                "name": appointment.organization.name,
-                "type": appointment.organization.organization_type,
-            },
-            "appointment_date": str(appointment.appointment_date),
-            "start_time": appointment.start_time.strftime("%H:%M"),
-            "end_time": appointment.end_time.strftime("%H:%M"),
-            "visit_type": appointment.visit_type,
-            "existing_conditions": appointment.existing_conditions,
-            "reason_for_visit": appointment.reason_for_visit,
-            "home_address": (
-                appointment.home_address
-                if appointment.visit_type == Appointment.VisitType.HOME
-                else ""
-            ),
-            "status": appointment.status,
-            "created_at": appointment.created_at.isoformat(),
-        })
+    results = [doctor_appointment_data(appointment) for appointment in appointments]
 
     return Response({
         "doctor_id": doctor.id,
@@ -1440,6 +1231,7 @@ def doctor_appointments(request):
     }, status=status.HTTP_200_OK)
 
 
+@never_cache
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def doctor_appointment_decision(request, appointment_id):
@@ -1453,7 +1245,7 @@ def doctor_appointment_decision(request, appointment_id):
     if error_response:
         return error_response
 
-    action = str(request.data.get("action", "")).upper().strip()
+    action = str(request.data.get("action", "")).upper().strip() if isinstance(request.data, Mapping) else ""
 
     allowed_actions = {
         "ACCEPT": Appointment.Status.CONFIRMED,
@@ -1468,23 +1260,25 @@ def doctor_appointment_decision(request, appointment_id):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    appointments = doctor_appointments_in_active_organizations(doctor)
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
+    appointments = appointments.filter(id=appointment_id)
     try:
         with transaction.atomic():
-            appointment = (
-                Appointment.objects
-                .select_for_update()
-                .filter(
-                    id=appointment_id,
-                    doctor=doctor,
-                )
-                .first()
-            )
-
-            if appointment is None:
+            patient_id = appointments.values_list("patient_id", flat=True).first()
+            if patient_id is None:
                 return Response(
                     {"error": "Appointment not found."},
                     status=status.HTTP_404_NOT_FOUND,
                 )
+            lock_schedule_accounts(doctor.user_id, patient_id)
+            appointment = appointments.select_related("organization").select_for_update(of=("self",)).first()
+            if appointment is None or appointment.patient_id != patient_id:
+                return Response({"error": "Appointment not found."}, status=404)
 
             if action in ["ACCEPT", "REJECT"] and appointment.status != Appointment.Status.PENDING:
                 return Response(
@@ -1504,7 +1298,7 @@ def doctor_appointment_decision(request, appointment_id):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            if action == "CANCEL" and appointment.status not in [Appointment.Status.PENDING, Appointment.Status.CONFIRMED]:
+            if action == "CANCEL" and appointment.status not in ACTIVE_APPOINTMENTS:
                 return Response(
                     {
                         "error": "Only pending or confirmed appointments can be cancelled.",
@@ -1513,10 +1307,20 @@ def doctor_appointment_decision(request, appointment_id):
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            appointment.status = allowed_actions[action]
-            appointment.save(update_fields=["status", "updated_at"])
+            kind = InAppNotification.Kind
+            if action == "CANCEL":
+                cancel_locked_appointment(appointment, doctor.user, [patient_id], request=request)
+            else:
+                if action == "COMPLETE":
+                    require_mutable_appointment(appointment)
+                appointment.status = allowed_actions[action]
+                appointment.save(update_fields=["status", "updated_at"])
+                if action == "ACCEPT":
+                    notify(patient_id, kind.APPOINTMENT_CONFIRMED, appointment.pk, appointment.updated_at.isoformat())
 
-    except Exception:
+    except SchedulingError as error:
+        return Response({"error": str(error)}, status=error.status)
+    except DatabaseError:
         logger.exception("Could not update doctor appointment.")
         return Response(
             {"error": "Could not update appointment. Please retry."},
@@ -1680,6 +1484,7 @@ def register_organization(request):
         status=status.HTTP_201_CREATED,
     )
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def superadmin_organization_applications(request):
@@ -1689,7 +1494,7 @@ def superadmin_organization_applications(request):
     Optional filter: ?status=PENDING
     """
 
-    admin, error_response = get_authenticated_superadmin(request)
+    admin, error_response = require_platform(request, PlatformPermission.VERIFICATION)
 
     if error_response:
         return error_response
@@ -1710,8 +1515,14 @@ def superadmin_organization_applications(request):
         OrganizationApplication.objects
         .filter(status=status_filter)
         .select_related("reviewed_by", "organization")
-        .order_by("-created_at")
+        .order_by("-created_at", "-id")
     )
+    applications = admin_directory_search(
+        applications, request, "organization_name", "registration_number", "city", "organization_email",
+    )
+    page = {}
+    if "page" in request.query_params:
+        applications, page = admin_page(applications, request)
 
     results = []
 
@@ -1744,25 +1555,33 @@ def superadmin_organization_applications(request):
                 if application.reviewed_at else None
             ),
             "created_at": application.created_at.isoformat(),
+            "organization_id": application.organization_id,
+            "organization_status": application.organization.verification_status if application.organization else None,
         })
 
     return Response({
         "status": status_filter,
         "count": len(results),
         "applications": results,
+        **page,
     }, status=status.HTTP_200_OK)
 
 @api_view(["POST"])
+@transaction.atomic
 def review_organization_application(request, application_id):
     # 1. Authenticate Super Admin
-    admin, error_response = get_authenticated_superadmin(request)
+    admin, error_response = require_platform(request, PlatformPermission.VERIFICATION, lock=True)
 
     if error_response:
         return error_response
 
     # 2. Validate action
-    action = request.data.get("action", "").upper()
-    rejection_reason = request.data.get("rejection_reason", "").strip()
+    if not isinstance(request.data, Mapping):
+        return Response({"error": "Provide a review decision."}, status=400)
+    action = request.data.get("action", "")
+    rejection_reason = request.data.get("rejection_reason", "")
+    action = action.strip().upper() if isinstance(action, str) else ""
+    rejection_reason = rejection_reason.strip() if isinstance(rejection_reason, str) else ""
 
     if action not in ["APPROVE", "REJECT"]:
         return Response(
@@ -1775,28 +1594,20 @@ def review_organization_application(request, application_id):
             {"error": "Please provide a rejection reason."},
             status=400,
         )
+    if len(rejection_reason) > 2000:
+        return Response({"error": "Review reasons are limited to 2,000 characters."}, status=400)
 
-    # 3. Find application
-    try:
-        application = OrganizationApplication.objects.get(
-            id=application_id
-        )
-    except OrganizationApplication.DoesNotExist:
-        return Response(
-            {"error": "Organization application not found."},
-            status=404,
-        )
-
-    # 4. Prevent reviewing an application twice
-    if application.status != OrganizationApplication.Status.PENDING:
-        return Response(
-            {"error": f"Application is already {application.status}."},
-            status=400,
-        )
-
-    # 5. Approve or reject
     try:
         with transaction.atomic():
+            application = OrganizationApplication.objects.select_for_update().filter(pk=application_id).first()
+            if application is None:
+                return Response({"error": "Organization application not found."}, status=404)
+            if application.status != OrganizationApplication.Status.PENDING:
+                return Response({"error": f"Application is already {application.status.lower()}."}, status=409)
+            from .governance_verification_models import OrganizationApplicationFollowup, VerificationDecision
+            followup = OrganizationApplicationFollowup.objects.filter(application=application).first()
+            if followup and followup.clarification_request and not followup.clarification_response and followup.expires_at > timezone.now():
+                return Response({"error": "A requested organization clarification is still pending."}, status=409)
 
             if action == "APPROVE":
 
@@ -1834,6 +1645,21 @@ def review_organization_application(request, application_id):
             application.reviewed_by = admin
             application.reviewed_at = timezone.now()
             application.save()
+            prior_decisions = VerificationDecision.objects.filter(application=application).count()
+            VerificationDecision.objects.create(
+                application=application, reviewer=admin, kind=VerificationDecision.Kind.ORGANIZATION,
+                decision=application.status, reason=rejection_reason, version=prior_decisions + 1,
+                snapshot={
+                    "organization_name": application.organization_name,
+                    "registration_number": application.registration_number,
+                    "organization_type": application.organization_type,
+                    "status": application.status,
+                },
+            )
+            record_admin_decision(
+                "ORGANIZATION_APPLICATION_APPROVE" if action == "APPROVE" else "ORGANIZATION_APPLICATION_REJECT",
+                admin, "OrganizationApplication", application.pk, application.organization,
+            )
 
         return Response(
             {
@@ -1854,7 +1680,9 @@ def review_organization_application(request, application_id):
             status=200,
         )
 
-    except Exception:
+    except IntegrityError:
+        return Response({"error": "The application conflicts with an existing organization."}, status=409)
+    except DatabaseError:
         return Response(
             {"error": "Something went wrong while reviewing the application."},
             status=500,
@@ -1892,9 +1720,13 @@ def organization_doctors(request, organization_id):
                 role=OrganizationMembership.MembershipRole.DOCTOR,
             )
             .select_related("user", "user__doctor_profile")
-            .prefetch_related(
-                "user__doctor_profile__department_assignments__department"
-            )
+            .prefetch_related(Prefetch(
+                "user__doctor_profile__department_assignments",
+                queryset=DoctorDepartment.objects.filter(
+                    organization=organization, department__organization=organization, department__is_active=True,
+                ).select_related("department"),
+                to_attr="organization_departments",
+            ))
             .order_by("user__first_name")
         )
 
@@ -1907,12 +1739,6 @@ def organization_doctors(request, organization_id):
                 profile = user.doctor_profile
             except DoctorProfile.DoesNotExist:
                 continue
-
-            assignments = DoctorDepartment.objects.filter(
-                doctor=profile,
-                organization=organization,
-                department__is_active=True,
-            ).select_related("department")
 
             results.append({
                 "id": profile.id,
@@ -1928,12 +1754,13 @@ def organization_doctors(request, organization_id):
                 "bio": profile.bio,
                 "is_verified": profile.is_verified,
                 "is_active": doctor_membership.is_active,
+                "account_active": user.is_active and user.role == User.Role.DOCTOR,
                 "departments": [
                     {
                         "id": assignment.department.id,
                         "name": assignment.department.name,
                     }
-                    for assignment in assignments
+                    for assignment in profile.organization_departments
                 ],
             })
 
@@ -2108,7 +1935,6 @@ def organization_doctors(request, organization_id):
 
     supabase_admin = None
     created_supabase_uid = None
-    activation_link = None
 
     try:
         # Create a Supabase account only for a new doctor.
@@ -2132,23 +1958,6 @@ def organization_doctors(request, organization_id):
                 raise Exception("Supabase doctor account creation failed.")
 
             created_supabase_uid = created_user.user.id
-
-            # Generate a password setup link. No email is sent automatically.
-            link_response = supabase_admin.auth.admin.generate_link({
-                "type": "recovery",
-                "email": email,
-                "options": {
-                    "redirect_to": os.getenv(
-                        "FRONTEND_INVITE_REDIRECT_URL",
-                        "http://localhost:5173/",
-                    ),
-                },
-            })
-
-            activation_link = link_response.properties.action_link
-
-            if not activation_link:
-                raise Exception("Could not generate doctor activation link.")
 
         # Create or update Django records.
         with transaction.atomic():
@@ -2189,7 +1998,7 @@ def organization_doctors(request, organization_id):
                     experience_years=experience_years,
                     consultation_fee=consultation_fee,
                     bio=bio,
-                    is_verified=True,
+                    is_verified=False,
                 )
             else:
                 doctor_profile = existing_profile
@@ -2255,6 +2064,7 @@ def organization_doctors(request, organization_id):
             status=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
+    setup_email_requested = request_staff_setup_email(email, supabase_admin) if created_supabase_uid else None
     return Response({
         "message": (
             "Doctor added successfully."
@@ -2279,182 +2089,87 @@ def organization_doctors(request, organization_id):
             ],
         },
         "account_created": existing_user is None,
-        "activation_link": activation_link,
-        "activation_instructions": (
-            "Share this link privately with the doctor so they can set "
-            "their password."
-            if activation_link else
-            "The doctor can use their existing Mediqo login."
-        ),
+        "setup_email_requested": setup_email_requested,
     }, status=status.HTTP_201_CREATED)
 
 @api_view(["POST"])
+@transaction.atomic
 def invite_organization_admin(request, application_id):
-    # 1. Authenticate Super Admin
-    admin, error_response = get_authenticated_superadmin(request)
-
+    admin, error_response = require_platform(request, PlatformPermission.ACCOUNTS, lock=True)
     if error_response:
         return error_response
 
-    # 2. Find approved application
-    try:
-        application = OrganizationApplication.objects.select_related(
-            "organization"
-        ).get(id=application_id)
-    except OrganizationApplication.DoesNotExist:
-        return Response({"error": "Application not found."}, status=404)
-
-    if application.status != OrganizationApplication.Status.APPROVED:
-        return Response(
-            {"error": "Only approved applications can receive invitations."},
-            status=400,
-        )
-
-    organization = application.organization
-
-    if not organization:
-        return Response(
-            {"error": "Approved organization record is missing."},
-            status=400,
-        )
-
-    if organization.verification_status != Organization.VerificationStatus.APPROVED:
-        return Response({"error": "Organization is not verified."}, status=400)
-
-    # 3. Check for existing accounts and memberships
-    admin_email = application.admin_email.strip().lower()
-
-    if User.objects.filter(email__iexact=admin_email).exists():
-        return Response(
-            {"error": "A Django user with this email already exists."},
-            status=409,
-        )
-
-    admin_membership_role = (
-        OrganizationMembership.MembershipRole.ORGANIZATION_ADMIN
-    )
-
-    if OrganizationMembership.objects.filter(
-        organization=organization,
-        role=admin_membership_role,
-        is_active=True,
-    ).exists():
-        return Response(
-            {"error": "This organization already has an admin membership."},
-            status=409,
-        )
-
-    # 4. Prepare account details
-    name_parts = application.admin_full_name.strip().split(maxsplit=1)
-    first_name = name_parts[0] if name_parts else ""
-    last_name = name_parts[1] if len(name_parts) > 1 else ""
-
+    admin_role = OrganizationMembership.MembershipRole.ORGANIZATION_ADMIN
     supabase_admin = None
     created_supabase_uid = None
-
     try:
-        supabase_admin = get_supabase_admin_client()
-
-        # 5. Create Supabase user WITHOUT sending an email
-        temporary_password = secrets.token_urlsafe(32)
-
-        created_user = supabase_admin.auth.admin.create_user({
-            "email": admin_email,
-            "password": temporary_password,
-            "email_confirm": True,
-            "user_metadata": {
-                "full_name": application.admin_full_name,
-                "role": "ORGANIZATION_ADMIN",
-                "organization_id": organization.id,
-            },
-        })
-
-        if not created_user.user:
-            raise Exception("Supabase user creation failed.")
-
-        created_supabase_uid = created_user.user.id
-
-        # 6. Generate a password recovery link WITHOUT sending an email
-        link_response = supabase_admin.auth.admin.generate_link({
-            "type": "recovery",
-            "email": admin_email,
-            "options": {
-                "redirect_to": os.getenv(
-                    "FRONTEND_INVITE_REDIRECT_URL",
-                    "http://localhost:5173/",
-                ),
-            },
-        })
-
-        action_link = link_response.properties.action_link
-
-        if not action_link:
-            raise Exception("Could not generate account activation link.")
-
-        # 7. Create Django user and organization membership
         with transaction.atomic():
+            application = OrganizationApplication.objects.select_for_update().filter(pk=application_id).first()
+            if application is None:
+                return Response({"error": "Application not found."}, status=404)
+            if application.status != OrganizationApplication.Status.APPROVED or application.organization_id is None:
+                return Response({"error": "Only approved applications can receive setup emails."}, status=400)
 
-            base_username = admin_email.split("@")[0][:140]
-            username = base_username
-            suffix = 1
+            organization = Organization.objects.select_for_update().filter(pk=application.organization_id).first()
+            if organization is None or organization.verification_status != Organization.VerificationStatus.APPROVED:
+                return Response({"error": "The organization must be approved."}, status=400)
 
-            while User.objects.filter(username=username).exists():
-                username = f"{base_username[:130]}_{suffix}"
-                suffix += 1
+            admin_email = application.admin_email.strip().lower()
+            admin_user = User.objects.filter(email__iexact=admin_email).first()
+            memberships = OrganizationMembership.objects.filter(organization=organization, role=admin_role, is_active=True)
+            if admin_user is not None:
+                # Retry only for the applicant's existing organization-admin binding.
+                if (not admin_user.is_active or not admin_user.supabase_uid or admin_user.role != User.Role.ORGANIZATION_ADMIN
+                        or not memberships.filter(user_id=admin_user.pk).exists()):
+                    return Response({"error": "This email is already associated with a different account or membership."}, status=409)
+            else:
+                if memberships.exists():
+                    return Response({"error": "This organization already has an active administrator."}, status=409)
+                supabase_admin = get_supabase_admin_client()
+                created_user = supabase_admin.auth.admin.create_user({
+                    "email": admin_email, "password": secrets.token_urlsafe(32), "email_confirm": True,
+                    "user_metadata": {"full_name": application.admin_full_name, "role": "ORGANIZATION_ADMIN", "organization_id": organization.pk},
+                })
+                if not created_user.user:
+                    raise RuntimeError("The identity provider did not create an account.")
+                created_supabase_uid = created_user.user.id
 
-            admin_user = User.objects.create(
-                username=username,
-                email=admin_email,
-                first_name=first_name,
-                last_name=last_name,
-                phone_number=application.admin_phone,
-                role=User.Role.ORGANIZATION_ADMIN,
-                supabase_uid=created_supabase_uid,
-                is_active=True,
-            )
-
-            OrganizationMembership.objects.create(
-                organization=organization,
-                user=admin_user,
-                role=admin_membership_role,
-                is_active=True,
-            )
-
-        # 8. Return the link to the authenticated Super Admin
-        return Response(
-            {
-                "message": "Organization admin account created successfully.",
-                "admin_email": admin_email,
-                "organization": organization.name,
-                "organization_id": organization.id,
-                "admin_user_id": admin_user.id,
-                "membership_role": admin_membership_role,
-                "invitation_sent": False,
-                "activation_link": action_link,
-                "instructions": (
-                    "Share this link privately with the organization admin. "
-                    "They can use it to set their password."
-                ),
-            },
-            status=201,
-        )
-
+                names = application.admin_full_name.split(maxsplit=1)
+                first_name = names[0] if names else ""
+                last_name = names[1] if len(names) > 1 else ""
+                base_username = admin_email.split("@")[0][:140]
+                username, suffix = base_username, 1
+                while User.objects.filter(username=username).exists():
+                    username = f"{base_username[:130]}_{suffix}"
+                    suffix += 1
+                admin_user = User.objects.create_user(
+                    username=username, email=admin_email, first_name=first_name, last_name=last_name,
+                    phone_number=application.admin_phone, role=User.Role.ORGANIZATION_ADMIN,
+                    supabase_uid=created_supabase_uid, is_active=True,
+                )
+                OrganizationMembership.objects.create(organization=organization, user=admin_user, role=admin_role, is_active=True)
+                record_admin_decision("ORGANIZATION_ADMIN_PROVISION", admin, "User", admin_user.pk, organization)
     except Exception:
-        # Delete the Supabase account if another step fails
         if created_supabase_uid and supabase_admin is not None:
             try:
-                supabase_admin.auth.admin.delete_user(
-                    str(created_supabase_uid)
-                )
+                supabase_admin.auth.admin.delete_user(str(created_supabase_uid))
             except Exception:
-                logger.exception("Could not clean up Supabase user.")
+                logger.error("Could not clean up the organization administrator identity.")
+        logger.error("Organization administrator account provisioning failed.")
+        return Response({"error": "Could not provision the organization administrator account."}, status=503)
 
-        logger.exception("Organization admin account creation failed.")
-
-        return Response(
-            {"error": "Admin account creation failed. Check backend logs."},
-            status=500,
-)
+    created = created_supabase_uid is not None
+    if not request_staff_setup_email(admin_email):
+        return Response({
+            "error": "The administrator account is ready. The setup email could not be confirmed. You can request it again.",
+            "invitation_sent": False,
+        }, status=503)
+    return Response({
+        "message": "Setup email requested for the organization administrator.",
+        "admin_email": admin_email, "organization": organization.name,
+        "organization_id": organization.pk, "admin_user_id": admin_user.pk,
+        "membership_role": admin_role, "invitation_sent": True,
+    }, status=201 if created else 200)
 
 
 # ==========================================
@@ -2462,6 +2177,7 @@ def invite_organization_admin(request, application_id):
 # ==========================================
 
 @api_view(["PATCH"])
+@transaction.atomic
 def organization_doctor_detail(request, organization_id, doctor_id):
 
     admin, membership, error_response = (
@@ -2494,8 +2210,10 @@ def organization_doctor_detail(request, organization_id, doctor_id):
         )
 
     doctor_user = doctor_membership.user
-    doctor_profile = doctor_user.doctor_profile
+    doctor_profile = DoctorProfile.objects.select_for_update().get(user=doctor_user)
     data = request.data
+    if _org_staff_verified_credentials_changed(doctor_user, doctor_profile, data):
+        return Response({"error": "Platform review is required before changing verified credentials."}, status=409)
 
     # Update doctor's name
     if "full_name" in data:
@@ -2808,28 +2526,15 @@ def organization_doctor_status(request, organization_id, doctor_id):
     if error_response:
         return error_response
 
-    doctor_membership = OrganizationMembership.objects.filter(
+    staff_scope = OrganizationMembership.objects.filter(
         organization=membership.organization,
         user__doctor_profile__id=doctor_id,
         role=OrganizationMembership.MembershipRole.DOCTOR,
-    ).select_related("user").first()
-
-    if doctor_membership is None:
-        return Response(
-            {"error": "Doctor not found in this organization."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    is_active = request.data.get("is_active")
-
-    if not isinstance(is_active, bool):
-        return Response(
-            {"error": "is_active must be true or false."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    doctor_membership.is_active = is_active
-    doctor_membership.save(update_fields=["is_active"])
+    )
+    doctor_membership, error = _change_organization_staff_status(request, admin, staff_scope, organization_id, "Doctor")
+    if error is not None:
+        return error
+    is_active = doctor_membership.is_active
 
     return Response({
         "message": (
@@ -2890,6 +2595,7 @@ def organization_nurses(request, organization_id):
                 "experience_years": nurse.experience_years,
                 "is_verified": nurse.is_verified,
                 "is_active": item.is_active,
+                "account_active": item.user.is_active and item.user.role == User.Role.NURSE,
             })
 
         return Response({
@@ -2985,7 +2691,7 @@ def organization_nurses(request, organization_id):
                 qualification=qualification,
                 license_number=license_number,
                 experience_years=experience_years,
-                is_verified=True,
+                is_verified=False,
             )
 
             OrganizationMembership.objects.create(
@@ -3012,7 +2718,8 @@ def organization_nurses(request, organization_id):
     try:
         auth_response = supabase.auth.admin.create_user({
             "email": email,
-            "email_confirm": False,
+            "password": secrets.token_urlsafe(32),
+            "email_confirm": True,
             "user_metadata": {
                 "full_name": full_name,
                 "role": "NURSE",
@@ -3045,7 +2752,7 @@ def organization_nurses(request, organization_id):
                 qualification=qualification,
                 license_number=license_number,
                 experience_years=experience_years,
-                is_verified=True,
+                is_verified=False,
             )
 
             OrganizationMembership.objects.create(
@@ -3054,30 +2761,7 @@ def organization_nurses(request, organization_id):
                 role=OrganizationMembership.MembershipRole.NURSE,
             )
 
-        link_response = supabase.auth.admin.generate_link({
-            "type": "recovery",
-            "email": email,
-        })
-
-        action_link = link_response.properties.action_link
-
-        return Response({
-            "message": "Nurse created successfully.",
-            "account_created": True,
-            "activation_link": action_link,
-            "nurse": {
-                "id": nurse.id,
-                "user_id": user.id,
-                "name": user.get_full_name(),
-                "email": user.email,
-                "qualification": nurse.qualification,
-                "license_number": nurse.license_number,
-                "experience_years": nurse.experience_years,
-                "is_verified": nurse.is_verified,
-            },
-        }, status=status.HTTP_201_CREATED)
-
-    except Exception as exc:
+    except Exception:
         if "supabase_uid" in locals():
             try:
                 supabase.auth.admin.delete_user(supabase_uid)
@@ -3086,14 +2770,30 @@ def organization_nurses(request, organization_id):
 
         return Response({
             "error": "Unable to create nurse account.",
-            "details": str(exc),
-        }, status=status.HTTP_400_BAD_REQUEST)
+        }, status=status.HTTP_502_BAD_GATEWAY)
+
+    return Response({
+        "message": "Nurse created successfully.",
+        "account_created": True,
+        "setup_email_requested": request_staff_setup_email(email, supabase),
+        "nurse": {
+            "id": nurse.id,
+            "user_id": user.id,
+            "name": user.get_full_name(),
+            "email": user.email,
+            "qualification": nurse.qualification,
+            "license_number": nurse.license_number,
+            "experience_years": nurse.experience_years,
+            "is_verified": nurse.is_verified,
+        },
+    }, status=status.HTTP_201_CREATED)
 
 # ==========================================
 # EDIT NURSE PROFILE
 # ==========================================
 
 @api_view(["PATCH"])
+@transaction.atomic
 def organization_nurse_detail(request, organization_id, nurse_id):
 
     admin, membership, error_response = (
@@ -3119,8 +2819,10 @@ def organization_nurse_detail(request, organization_id, nurse_id):
         )
 
     user = nurse_membership.user
-    nurse = user.nurse_profile
+    nurse = NurseProfile.objects.select_for_update().get(user=user)
     data = request.data
+    if _org_staff_verified_credentials_changed(user, nurse, data):
+        return Response({"error": "Platform review is required before changing verified credentials."}, status=409)
 
     # Update name
     if "full_name" in data:
@@ -3232,28 +2934,15 @@ def organization_nurse_status(request, organization_id, nurse_id):
     if error_response:
         return error_response
 
-    nurse_membership = OrganizationMembership.objects.filter(
+    staff_scope = OrganizationMembership.objects.filter(
         organization=membership.organization,
         user__nurse_profile__id=nurse_id,
         role=OrganizationMembership.MembershipRole.NURSE,
-    ).select_related("user").first()
-
-    if nurse_membership is None:
-        return Response(
-            {"error": "Nurse not found in this organization."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    is_active = request.data.get("is_active")
-
-    if not isinstance(is_active, bool):
-        return Response(
-            {"error": "is_active must be true or false."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    nurse_membership.is_active = is_active
-    nurse_membership.save(update_fields=["is_active"])
+    )
+    nurse_membership, error = _change_organization_staff_status(request, admin, staff_scope, organization_id, "Nurse")
+    if error is not None:
+        return error
+    is_active = nurse_membership.is_active
 
     return Response({
         "message": (
@@ -3268,11 +2957,49 @@ def organization_nurse_status(request, organization_id, nurse_id):
     }, status=status.HTTP_200_OK)
 
 
+def _change_organization_staff_status(request, actor, staff_scope, organization_id, label):
+    from .organization_operations_services import active_membership, lock_approved_organization, set_staff_membership_active
+
+    staff_id = staff_scope.values_list("user_id", flat=True).first()
+    not_found = Response({"error": f"{label} not found in this organization."}, status=404)
+    if staff_id is None:
+        return None, not_found
+    active = request.data.get("is_active")
+    if not isinstance(active, bool):
+        return None, Response({"error": "is_active must be true or false."}, status=400)
+    with transaction.atomic():
+        lock_schedule_accounts(actor.pk, staff_id)
+        organization = lock_approved_organization(organization_id)
+        if organization is None or not active_membership(organization_id, actor).exists():
+            return None, Response({"error": "Organization access denied."}, status=403)
+        member = staff_scope.select_related("user").first()
+        if member is None:
+            return None, not_found
+        if active and (not member.user.is_active or member.user.role != member.role):
+            return None, Response({"error": f"This {label.lower()} account is not active."}, status=409)
+        set_staff_membership_active(member, active)
+        log_audit_event(
+            AuditLog.Action.STAFF_MEMBERSHIP_CHANGE, actor=actor, organization=organization,
+            target_model="OrganizationMembership", target_id=member.pk, request=request,
+        )
+    return member, None
+
+
 # ==========================================
 # ORGANIZATION APPOINTMENT MANAGEMENT
 # ==========================================
 
+def _org_staff_verified_credentials_changed(user, profile, data):
+    credentials = {
+        "full_name": user.get_full_name(), "qualification": profile.qualification, "license_number": profile.license_number,
+    }
+    if isinstance(profile, DoctorProfile):
+        credentials["specialization"] = profile.specialization
+    return profile.is_verified and any(key in data and str(data[key]).strip() != value for key, value in credentials.items())
+
+
 @api_view(["GET"])
+@never_cache
 def organization_appointments(request, organization_id):
 
     admin, membership, error_response = (
@@ -3292,7 +3019,14 @@ def organization_appointments(request, organization_id):
         "patient",
         "doctor",
         "doctor__user",
-    ).order_by("-appointment_date", "-start_time")
+    ).only(
+        "id", "patient_name", "patient__id", "patient__first_name", "patient__last_name",
+        "doctor__id", "doctor__specialization", "doctor__user__first_name", "doctor__user__last_name",
+        "doctor__user__username", "appointment_date", "start_time", "end_time", "visit_type", "status", "created_at",
+        "schedule_timezone", "scheduled_start", "scheduled_end",
+    ).order_by("-appointment_date", "-start_time", "-id")
+
+    operations_view = request.query_params.get("view") == "operations"
 
     # Filter by status
     appointment_status = request.query_params.get("status")
@@ -3342,6 +3076,25 @@ def organization_appointments(request, organization_id):
             doctor_id=doctor_id
         )
 
+    pagination = {}
+    if operations_view:
+        query = request.query_params.get("search", "").strip()
+        if len(query) > 120:
+            return Response({"error": "Enter a shorter appointment search."}, status=400)
+        if query:
+            patient_name = Q(patient_name__icontains=query)
+            fallback_patient = Q(patient_name="") & _appointment_person_search("patient", query)
+            appointments = appointments.filter(patient_name | fallback_patient | _appointment_person_search("doctor__user", query))
+        page = request.query_params.get("page", "1")
+        if not page.isascii() or not page.isdigit() or len(page) > 7 or int(page) < 1:
+            return Response({"error": "Enter a valid appointment page."}, status=400)
+        page = int(page)
+        page_size = 30
+        total = appointments.count()
+        start = (page - 1) * page_size
+        appointments = appointments[start:start + page_size]
+        pagination = {"page": page, "total": total, "has_next": start + page_size < total}
+
     results = []
 
     for appointment in appointments:
@@ -3351,14 +3104,11 @@ def organization_appointments(request, organization_id):
         results.append({
             "id": appointment.id,
             "patient": {
-                "id": patient.id,
-                "name": patient.get_full_name(),
-                "email": patient.email,
-                "phone_number": patient.phone_number,
+                "name": appointment.patient_name or patient.get_full_name() or "Patient",
             },
             "doctor": {
                 "id": doctor.id,
-                "name": doctor.user.get_full_name(),
+                "name": doctor.user.get_full_name() or doctor.user.username,
                 "specialization": doctor.specialization,
             },
             "appointment_date": str(appointment.appointment_date),
@@ -3366,9 +3116,8 @@ def organization_appointments(request, organization_id):
             "end_time": str(appointment.end_time),
             "visit_type": appointment.visit_type,
             "status": appointment.status,
-            "reason": appointment.reason,
-            "home_address": appointment.home_address,
-            "created_at": appointment.created_at,
+            **appointment_time_data(appointment),
+            **({} if operations_view else {"created_at": appointment.created_at}),
         })
 
     return Response({
@@ -3376,407 +3125,68 @@ def organization_appointments(request, organization_id):
         "organization_name": organization.name,
         "count": len(results),
         "appointments": results,
+        **pagination,
     }, status=status.HTTP_200_OK)
+
+
+def _appointment_person_search(prefix, query):
+    search = Q(**{f"{prefix}__username__icontains": query})
+    name = Q()
+    for part in query.split():
+        name &= Q(**{f"{prefix}__first_name__icontains": part}) | Q(**{f"{prefix}__last_name__icontains": part})
+    return search | name
 
 
 # ==========================================
 # DOCTOR ACCOUNT ACTIVATION LINK
 # ==========================================
 
+def request_staff_setup_email(email, client=None):
+    try:
+        client = client if client is not None else get_supabase_admin_client()
+        client.auth.reset_password_for_email(
+            email, {"redirect_to": os.getenv("FRONTEND_INVITE_REDIRECT_URL", "http://localhost:5173/")},
+        )
+        return True
+    except Exception:
+        logger.warning("Supabase did not confirm an account setup email request.")
+        return False
+
+
+def _request_organization_staff_setup_email(request, organization_id, profile_id, role):
+    _, organization_membership, error = get_authenticated_organization_admin(request, organization_id)
+    if error is not None:
+        return error
+    member = OrganizationMembership.objects.filter(
+        organization=organization_membership.organization, role=role, is_active=True,
+        user__role=role, user__is_active=True,
+        **{f"user__{role.lower()}_profile__id": profile_id},
+    ).select_related("user").first()
+    if member is None:
+        return Response({"error": "Active clinician membership not found."}, status=404)
+    if not member.user.supabase_uid or not member.user.email:
+        return Response({"error": "This clinician has no linked account email."}, status=409)
+    if not request_staff_setup_email(member.user.email):
+        return Response({"error": "The setup email request could not be confirmed. Try again later."}, status=502)
+    return Response({"message": "Account setup email requested for the clinician."})
+
+
 @api_view(["POST"])
 def regenerate_doctor_activation_link(request, organization_id, doctor_id):
-    """
-    Generate a fresh Supabase password-recovery link for a doctor
-    who already belongs to the requested organization.
-
-    Only an active Organization Admin of the approved organization
-    can generate this link.
-    """
-
-    admin, organization_membership, error_response = (
-        get_authenticated_organization_admin(request, organization_id)
-    )
-
-    if error_response:
-        return error_response
-
-    doctor_membership = (
-        OrganizationMembership.objects
-        .filter(
-            organization=organization_membership.organization,
-            role=OrganizationMembership.MembershipRole.DOCTOR,
-            is_active=True,
-            user__doctor_profile__id=doctor_id,
-        )
-        .select_related("user", "user__doctor_profile")
-        .first()
-    )
-
-    if doctor_membership is None:
-        return Response(
-            {"error": "The doctor is not an active member of this organization."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    doctor_user = doctor_membership.user
-
-    if not doctor_user.supabase_uid:
-        return Response(
-            {"error": "This doctor's account is not linked to Supabase Auth."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    if not doctor_user.email:
-        return Response(
-            {"error": "The doctor's account does not have an email address."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        supabase_admin = get_supabase_admin_client()
-        link_response = supabase_admin.auth.admin.generate_link({
-            "type": "recovery",
-            "email": doctor_user.email,
-            "options": {
-                "redirect_to": os.getenv(
-                    "FRONTEND_INVITE_REDIRECT_URL",
-                    "http://localhost:5173/",
-                ),
-            },
-        })
-
-        activation_link = (
-            getattr(
-                getattr(link_response, "properties", None),
-                "action_link",
-                None,
-            )
-        )
-
-        if not activation_link:
-            logger.error(
-                "Supabase did not return an activation link for doctor profile %s.",
-                doctor_id,
-            )
-            return Response(
-                {"error": "Supabase could not generate an activation link. Please try again."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-
-        return Response(
-            {
-                "message": "A fresh doctor account activation link was generated.",
-                "doctor_id": doctor_id,
-                "email": doctor_user.email,
-                "activation_link": activation_link,
-                "activation_instructions": (
-                    "Share this link privately with the doctor. "
-                    "The doctor can use it to set a new password."
-                ),
-            },
-            status=status.HTTP_200_OK,
-        )
-
-    except Exception:
-        logger.exception(
-            "Failed to generate activation link for doctor profile %s.",
-            doctor_id,
-        )
-        return Response(
-            {"error": "Unable to generate the activation link right now. Please try again."},
-            status=status.HTTP_502_BAD_GATEWAY,
-        )
+    return _request_organization_staff_setup_email(request, organization_id, doctor_id, User.Role.DOCTOR)
 
 
+@api_view(["POST"])
+def request_nurse_setup_email(request, organization_id, nurse_id):
+    return _request_organization_staff_setup_email(request, organization_id, nurse_id, User.Role.NURSE)
 
-# ==========================================
-# ORGANIZATION DOCTOR AVAILABILITY MANAGEMENT
-# ==========================================
-
-def validate_availability_data(data, instance=None):
-    """Validate and prepare doctor availability fields."""
-
-    weekday = data.get(
-        "weekday",
-        instance.weekday if instance else None
-    )
-    start_value = data.get(
-        "start_time",
-        instance.start_time.strftime("%H:%M") if instance else None
-    )
-    end_value = data.get(
-        "end_time",
-        instance.end_time.strftime("%H:%M") if instance else None
-    )
-    duration = data.get(
-        "slot_duration_minutes",
-        instance.slot_duration_minutes if instance else 30
-    )
-
-    try:
-        weekday = int(weekday)
-        start_time = datetime.strptime(
-            str(start_value), "%H:%M"
-        ).time()
-        end_time = datetime.strptime(
-            str(end_value), "%H:%M"
-        ).time()
-        duration = int(duration)
-    except (ValueError, TypeError):
-        return None, "Provide a valid weekday, time and slot duration."
-
-    if weekday not in range(7):
-        return None, "Weekday must be between 0 (Monday) and 6 (Sunday)."
-
-    if end_time <= start_time:
-        return None, "End time must be later than start time."
-
-    if duration not in [15, 30, 60]:
-        return None, "Slot duration must be 15, 30 or 60 minutes."
-
-    return {
-        "weekday": weekday,
-        "start_time": start_time,
-        "end_time": end_time,
-        "slot_duration_minutes": duration,
-    }, None
-
-
-def availability_has_overlap(doctor, organization, values, exclude_id=None):
-    """Prevent overlapping schedules for the same doctor and weekday."""
-
-    schedules = DoctorAvailability.objects.filter(
-        doctor=doctor,
-        organization=organization,
-        weekday=values["weekday"],
-        is_active=True,
-    )
-
-    if exclude_id:
-        schedules = schedules.exclude(id=exclude_id)
-
-    for schedule in schedules:
-        if (
-            values["start_time"] < schedule.end_time
-            and values["end_time"] > schedule.start_time
-        ):
-            return True
-
-    return False
-
-
-@api_view(["GET", "POST"])
-def organization_doctor_availability(request, organization_id):
-
-    admin, membership, error_response = (
-        get_authenticated_organization_admin(
-            request, organization_id
-        )
-    )
-
-    if error_response:
-        return error_response
-
-    organization = membership.organization
-
-    if request.method == "GET":
-        schedules = (
-            DoctorAvailability.objects
-            .filter(organization=organization)
-            .select_related("doctor", "doctor__user")
-            .order_by("weekday", "start_time")
-        )
-
-        doctor_id = request.query_params.get("doctor_id")
-
-        if doctor_id:
-            if not doctor_id.isdigit():
-                return Response(
-                    {"error": "Invalid doctor ID."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            schedules = schedules.filter(doctor_id=doctor_id)
-
-        results = []
-
-        for item in schedules:
-            results.append({
-                "id": item.id,
-                "doctor_id": item.doctor_id,
-                "doctor_name": (
-                    item.doctor.user.get_full_name()
-                    or item.doctor.user.username
-                ),
-                "weekday": item.weekday,
-                "weekday_name": item.get_weekday_display(),
-                "start_time": item.start_time.strftime("%H:%M"),
-                "end_time": item.end_time.strftime("%H:%M"),
-                "slot_duration_minutes": item.slot_duration_minutes,
-                "is_active": item.is_active,
-            })
-
-        return Response({
-            "organization_id": organization.id,
-            "count": len(results),
-            "schedules": results,
-        }, status=status.HTTP_200_OK)
-
-    # POST: CREATE A SCHEDULE
-    doctor_id = request.data.get("doctor_id")
-
-    try:
-        doctor_id = int(doctor_id)
-        doctor = DoctorProfile.objects.get(
-            id=doctor_id,
-            is_verified=True,
-            user__role=User.Role.DOCTOR,
-        )
-    except (ValueError, TypeError, DoctorProfile.DoesNotExist):
-        return Response(
-            {"error": "Verified doctor not found."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    active_membership = OrganizationMembership.objects.filter(
-        organization=organization,
-        user=doctor.user,
-        role=OrganizationMembership.MembershipRole.DOCTOR,
-        is_active=True,
-    ).exists()
-
-    if not active_membership:
-        return Response(
-            {"error": "Doctor is not an active member of this organization."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    values, error = validate_availability_data(request.data)
-
-    if error:
-        return Response(
-            {"error": error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if availability_has_overlap(doctor, organization, values):
-        return Response(
-            {"error": "This schedule overlaps an existing schedule."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    schedule = DoctorAvailability.objects.create(
-        doctor=doctor,
-        organization=organization,
-        **values,
-        is_active=True,
-    )
-
-    return Response({
-        "message": "Doctor availability created successfully.",
-        "schedule": {
-            "id": schedule.id,
-            "doctor_id": doctor.id,
-            "doctor_name": doctor.user.get_full_name(),
-            "weekday": schedule.weekday,
-            "weekday_name": schedule.get_weekday_display(),
-            "start_time": schedule.start_time.strftime("%H:%M"),
-            "end_time": schedule.end_time.strftime("%H:%M"),
-            "slot_duration_minutes": schedule.slot_duration_minutes,
-            "is_active": schedule.is_active,
-        },
-    }, status=status.HTTP_201_CREATED)
-
-
-@api_view(["PATCH", "DELETE"])
-def organization_doctor_availability_detail(
-    request, organization_id, availability_id
-):
-
-    admin, membership, error_response = (
-        get_authenticated_organization_admin(
-            request, organization_id
-        )
-    )
-
-    if error_response:
-        return error_response
-
-    try:
-        schedule = DoctorAvailability.objects.get(
-            id=availability_id,
-            organization=membership.organization,
-        )
-    except DoctorAvailability.DoesNotExist:
-        return Response(
-            {"error": "Availability schedule not found."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    # DELETE: SOFT DEACTIVATE
-    if request.method == "DELETE":
-        schedule.is_active = False
-        schedule.save(update_fields=["is_active"])
-
-        return Response({
-            "message": "Availability schedule deactivated.",
-            "id": schedule.id,
-            "is_active": False,
-        }, status=status.HTTP_200_OK)
-
-    # PATCH: UPDATE SCHEDULE
-    values, error = validate_availability_data(
-        request.data, instance=schedule
-    )
-
-    if error:
-        return Response(
-            {"error": error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if availability_has_overlap(
-        schedule.doctor,
-        schedule.organization,
-        values,
-        exclude_id=schedule.id,
-    ):
-        return Response(
-            {"error": "This schedule overlaps an existing schedule."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    for field, value in values.items():
-        setattr(schedule, field, value)
-
-    if "is_active" in request.data:
-        if not isinstance(request.data["is_active"], bool):
-            return Response(
-                {"error": "is_active must be true or false."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        schedule.is_active = request.data["is_active"]
-
-    schedule.save()
-
-    return Response({
-        "message": "Availability schedule updated successfully.",
-        "schedule": {
-            "id": schedule.id,
-            "doctor_id": schedule.doctor_id,
-            "weekday": schedule.weekday,
-            "weekday_name": schedule.get_weekday_display(),
-            "start_time": schedule.start_time.strftime("%H:%M"),
-            "end_time": schedule.end_time.strftime("%H:%M"),
-            "slot_duration_minutes": schedule.slot_duration_minutes,
-            "is_active": schedule.is_active,
-        },
-    }, status=status.HTTP_200_OK)
 
 
 # ==========================================
 # DOCTOR DASHBOARD & SELF-SERVICE MANAGEMENT
 # ==========================================
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def doctor_overview(request):
@@ -3785,26 +3195,41 @@ def doctor_overview(request):
     if error_response:
         return error_response
 
-    today = timezone.localdate()
-    appointments = Appointment.objects.filter(doctor=doctor)
-
-    total_appointments = appointments.count()
-    today_appointments = appointments.filter(appointment_date=today).count()
-    pending_appointments = appointments.filter(status=Appointment.Status.PENDING).count()
-    completed_appointments = appointments.filter(status=Appointment.Status.COMPLETED).count()
-    upcoming_consultations = appointments.filter(
-        appointment_date__gte=today,
-        status=Appointment.Status.CONFIRMED,
-    ).count()
-
-    has_active_availability = DoctorAvailability.objects.filter(
-        doctor=doctor,
-        is_active=True,
-    ).exists()
+    now = timezone.now()
+    today = timezone.localdate(now)
+    schedule_timezone = None
+    appointments = doctor_appointments_in_active_organizations(doctor)
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    availability = DoctorAvailability.objects.filter(
+        doctor=doctor, is_active=True,
+        organization_id__in=active_clinician_memberships(doctor.user, User.Role.DOCTOR).values("organization_id"),
+    )
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
+        availability = availability.filter(organization_id=organization_id)
+        membership = active_clinician_memberships(doctor.user, User.Role.DOCTOR).filter(
+            organization_id=organization_id,
+        ).select_related("organization").first()
+        if membership is not None:
+            try:
+                zone = organization_zone(membership.organization)
+            except SchedulingError as error:
+                return Response({"error": str(error)}, status=error.status)
+            schedule_timezone = zone.key
+            today = now.astimezone(zone).date()
+    stats = appointments.aggregate(
+        total_appointments=Count("pk"), today_appointments=Count("pk", filter=Q(appointment_date=today)),
+        pending_appointments=Count("pk", filter=Q(status=Appointment.Status.PENDING)),
+        completed_appointments=Count("pk", filter=Q(status=Appointment.Status.COMPLETED)),
+        upcoming_consultations=Count("pk", filter=upcoming_filter(now) & Q(status=Appointment.Status.CONFIRMED)),
+    )
+    stats["availability_status"] = availability.exists()
 
     today_list = (
         appointments.filter(appointment_date=today)
-        .select_related("patient", "organization")
+        .select_related("organization")
         .order_by("start_time")
     )
 
@@ -3826,25 +3251,31 @@ def doctor_overview(request):
             "home_address": app.home_address if app.visit_type == Appointment.VisitType.HOME else "",
             "organization_name": app.organization.name,
             "organization_id": app.organization.id,
+            **appointment_time_data(app),
         })
 
-    return Response({
+    response = {
         "doctor": {
             "id": doctor.id,
             "name": doctor.user.get_full_name() or doctor.user.username,
             "specialization": doctor.specialization,
             "is_verified": doctor.is_verified,
         },
-        "stats": {
-            "total_appointments": total_appointments,
-            "today_appointments": today_appointments,
-            "pending_appointments": pending_appointments,
-            "completed_appointments": completed_appointments,
-            "upcoming_consultations": upcoming_consultations,
-            "availability_status": has_active_availability,
-        },
+        "stats": stats,
         "today_appointments": today_results,
-    }, status=status.HTTP_200_OK)
+        "timezone": schedule_timezone,
+    }
+    if request.query_params.get("include") == "activity":
+        encounters = appointments.filter(pk__in=doctor_care_appointments(doctor).values("pk"))
+        activity = []
+        for model, kind in ((ConsultationNote, "CONSULTATION"), (Prescription, "PRESCRIPTION")):
+            items = records_in_care_encounters(model.objects.filter(doctor=doctor), encounters).order_by("-created_at", "-pk")
+            for item in items.values("id", "appointment_id", "patient_id", "created_at", "appointment__patient_name")[:4]:
+                item["kind"] = kind
+                item["patient_name"] = item.pop("appointment__patient_name")
+                activity.append(item)
+        response["recent_activity"] = sorted(activity, key=lambda item: item["created_at"], reverse=True)[:4]
+    return Response(response)
 
 
 @api_view(["GET", "PATCH"])
@@ -3904,6 +3335,7 @@ def doctor_profile(request):
             "experience_years": doctor.experience_years,
             "consultation_fee": str(doctor.consultation_fee),
             "bio": doctor.bio,
+            "profile_picture_url": doctor.profile_picture_url,
             "is_verified": doctor.is_verified,
             "assigned_organizations": orgs_data,
             "assigned_departments": depts_data,
@@ -4019,200 +3451,7 @@ def doctor_organizations(request):
     }, status=status.HTTP_200_OK)
 
 
-@api_view(["GET", "POST"])
-@permission_classes([AllowAny])
-def doctor_availability(request):
-    """Doctor schedule listing and creation for assigned organizations."""
-    doctor, error_response = get_authenticated_doctor(request)
-    if error_response:
-        return error_response
-
-    if request.method == "GET":
-        schedules = (
-            DoctorAvailability.objects
-            .filter(doctor=doctor)
-            .select_related("organization")
-            .order_by("organization", "weekday", "start_time")
-        )
-
-        org_id = request.query_params.get("organization_id")
-        if org_id:
-            if not org_id.isdigit():
-                return Response(
-                    {"error": "Invalid organization ID."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            schedules = schedules.filter(organization_id=int(org_id))
-
-        results = []
-        for item in schedules:
-            results.append({
-                "id": item.id,
-                "organization_id": item.organization_id,
-                "organization_name": item.organization.name,
-                "weekday": item.weekday,
-                "weekday_name": item.get_weekday_display(),
-                "start_time": item.start_time.strftime("%H:%M"),
-                "end_time": item.end_time.strftime("%H:%M"),
-                "slot_duration_minutes": item.slot_duration_minutes,
-                "is_active": item.is_active,
-            })
-
-        return Response({
-            "doctor_id": doctor.id,
-            "count": len(results),
-            "schedules": results,
-        }, status=status.HTTP_200_OK)
-
-    # POST: Create a schedule
-    org_id = request.data.get("organization_id")
-    if not org_id:
-        return Response(
-            {"error": "Please select an organization."},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    try:
-        organization = Organization.objects.get(
-            id=int(org_id),
-            verification_status=Organization.VerificationStatus.APPROVED,
-        )
-    except (ValueError, TypeError, Organization.DoesNotExist):
-        return Response(
-            {"error": "Approved organization not found."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    is_member = OrganizationMembership.objects.filter(
-        organization=organization,
-        user=doctor.user,
-        role=OrganizationMembership.MembershipRole.DOCTOR,
-        is_active=True,
-    ).exists()
-
-    if not is_member:
-        return Response(
-            {"error": "You do not have an active doctor membership at this organization."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    values, val_error = validate_availability_data(request.data)
-    if val_error:
-        return Response(
-            {"error": val_error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if availability_has_overlap(doctor, organization, values):
-        return Response(
-            {"error": "This shift overlaps an existing schedule for that day."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    schedule = DoctorAvailability.objects.create(
-        doctor=doctor,
-        organization=organization,
-        **values,
-        is_active=True,
-    )
-
-    return Response({
-        "message": "Availability schedule created successfully.",
-        "schedule": {
-            "id": schedule.id,
-            "organization_id": organization.id,
-            "organization_name": organization.name,
-            "weekday": schedule.weekday,
-            "weekday_name": schedule.get_weekday_display(),
-            "start_time": schedule.start_time.strftime("%H:%M"),
-            "end_time": schedule.end_time.strftime("%H:%M"),
-            "slot_duration_minutes": schedule.slot_duration_minutes,
-            "is_active": schedule.is_active,
-        }
-    }, status=status.HTTP_201_CREATED)
-
-
-@api_view(["PATCH", "DELETE"])
-@permission_classes([AllowAny])
-def doctor_availability_detail(request, availability_id):
-    """Edit or deactivate a doctor's own availability schedule."""
-    doctor, error_response = get_authenticated_doctor(request)
-    if error_response:
-        return error_response
-
-    try:
-        schedule = DoctorAvailability.objects.select_related("organization").get(
-            id=availability_id,
-            doctor=doctor,
-        )
-    except DoctorAvailability.DoesNotExist:
-        return Response(
-            {"error": "Availability schedule not found or access denied."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    if request.method == "DELETE":
-        schedule.is_active = False
-        schedule.save(update_fields=["is_active"])
-
-        # Retain confirmed appointments
-        retained_count = Appointment.objects.filter(
-            doctor=doctor,
-            organization=schedule.organization,
-            appointment_date__gte=timezone.localdate(),
-            status=Appointment.Status.CONFIRMED,
-        ).count()
-
-        return Response({
-            "message": "Availability schedule deactivated. Confirmed appointments remain active.",
-            "id": schedule.id,
-            "is_active": False,
-            "retained_confirmed_appointments": retained_count,
-        }, status=status.HTTP_200_OK)
-
-    # PATCH
-    values, val_error = validate_availability_data(request.data, instance=schedule)
-    if val_error:
-        return Response(
-            {"error": val_error},
-            status=status.HTTP_400_BAD_REQUEST,
-        )
-
-    if availability_has_overlap(doctor, schedule.organization, values, exclude_id=schedule.id):
-        return Response(
-            {"error": "This shift overlaps an existing schedule for that day."},
-            status=status.HTTP_409_CONFLICT,
-        )
-
-    for field, val in values.items():
-        setattr(schedule, field, val)
-
-    if "is_active" in request.data:
-        if not isinstance(request.data["is_active"], bool):
-            return Response(
-                {"error": "is_active must be true or false."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        schedule.is_active = request.data["is_active"]
-
-    schedule.save()
-
-    return Response({
-        "message": "Availability schedule updated successfully.",
-        "schedule": {
-            "id": schedule.id,
-            "organization_id": schedule.organization_id,
-            "organization_name": schedule.organization.name,
-            "weekday": schedule.weekday,
-            "weekday_name": schedule.get_weekday_display(),
-            "start_time": schedule.start_time.strftime("%H:%M"),
-            "end_time": schedule.end_time.strftime("%H:%M"),
-            "slot_duration_minutes": schedule.slot_duration_minutes,
-            "is_active": schedule.is_active,
-        }
-    }, status=status.HTTP_200_OK)
-
-
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def doctor_patients(request):
@@ -4222,11 +3461,15 @@ def doctor_patients(request):
         return error_response
 
     appointments = (
-        Appointment.objects
-        .filter(doctor=doctor)
-        .select_related("patient", "organization")
+        doctor_care_appointments(doctor)
+        .select_related("organization")
         .order_by("-appointment_date", "-start_time")
     )
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
 
     patients_map = {}
     for app in appointments:
@@ -4253,6 +3496,7 @@ def doctor_patients(request):
             "status": app.status,
             "reason": app.reason_for_visit,
             "organization_name": app.organization.name,
+            "organization_id": app.organization_id,
         })
 
     return Response({
@@ -4267,54 +3511,10 @@ def doctor_patients(request):
 # ==========================================
 
 def get_authenticated_patient(request):
-    """
-    Authenticate the patient using Supabase Bearer access token.
-    Returns (patient_user, error_response).
-    """
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return None, Response(
-            {"error": "Authentication required. Please log in."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    access_token = auth_header.split(" ", 1)[1].strip()
-    if not access_token:
-        return None, Response(
-            {"error": "Missing access token."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    try:
-        auth_user = get_supabase_user(access_token)
-    except Exception:
-        logger.warning("Patient authentication failed.", exc_info=True)
-        return None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if auth_user is None:
-        return None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    User = get_user_model()
-    patient = User.objects.filter(
-        supabase_uid=auth_user.id,
-        role=User.Role.PATIENT,
-    ).first()
-
-    if patient is None:
-        return None, Response(
-            {"error": "Patient account not found."},
-            status=status.HTTP_403_FORBIDDEN,
-        )
-
-    return patient, None
+    return get_active_local_user(request, User.Role.PATIENT)
 
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def patient_overview(request):
@@ -4323,26 +3523,33 @@ def patient_overview(request):
     if error_response:
         return error_response
 
-    today = timezone.localdate()
     appointments = (
         Appointment.objects.filter(patient=patient)
         .select_related("doctor", "doctor__user", "organization")
         .order_by("appointment_date", "start_time")
     )
 
-    total_appointments = appointments.count()
-    upcoming = appointments.filter(
-        appointment_date__gte=today,
-        status__in=[Appointment.Status.PENDING, Appointment.Status.CONFIRMED],
+    upcoming = upcoming_filter()
+    stats = appointments.aggregate(
+        total_appointments=Count("pk"),
+        upcoming_appointments=Count("pk", filter=upcoming),
+        completed_appointments=Count("pk", filter=Q(status=Appointment.Status.COMPLETED)),
+        pending_appointments=Count("pk", filter=Q(status=Appointment.Status.PENDING)),
+        cancelled_appointments=Count("pk", filter=Q(status__in=[Appointment.Status.CANCELLED, Appointment.Status.REJECTED])),
     )
-    upcoming_count = upcoming.count()
-    completed_count = appointments.filter(status=Appointment.Status.COMPLETED).count()
-    pending_count = appointments.filter(status=Appointment.Status.PENDING).count()
-    cancelled_count = appointments.filter(
-        status__in=[Appointment.Status.CANCELLED, Appointment.Status.REJECTED]
-    ).count()
 
-    next_appointment = upcoming.first()
+    candidates = appointments.filter(upcoming)
+    next_booked = candidates.filter(scheduled_start__isnull=False).order_by("scheduled_start", "pk").values("pk")[:1]
+    next_legacy = candidates.filter(scheduled_start__isnull=True).order_by("appointment_date", "start_time", "pk").values("pk")[:1]
+    next_options = (
+        (appointment_interval(appointment)[0], appointment)
+        for appointment in appointments.filter(pk__in=(Subquery(next_booked), Subquery(next_legacy)))
+    )
+    _, next_appointment = min(
+        ((start, appointment) for start, appointment in next_options if start is not None),
+        key=lambda option: (option[0], option[1].pk),
+        default=(None, None),
+    )
     next_data = None
     if next_appointment:
         next_data = {
@@ -4355,7 +3562,11 @@ def patient_overview(request):
             "end_time": next_appointment.end_time.strftime("%H:%M"),
             "visit_type": next_appointment.visit_type,
             "status": next_appointment.status,
+            **appointment_time_data(next_appointment),
         }
+
+    if request.query_params.get("include") == "health":
+        return Response({"stats": stats, "next_appointment": next_data, "health": patient_overview_health(request, patient)})
 
     recent_list = []
     for app in appointments.order_by("-appointment_date", "-start_time")[:4]:
@@ -4378,18 +3589,42 @@ def patient_overview(request):
             "email": patient.email,
             "phone_number": patient.phone_number,
         },
-        "stats": {
-            "total_appointments": total_appointments,
-            "upcoming_appointments": upcoming_count,
-            "pending_appointments": pending_count,
-            "completed_appointments": completed_count,
-            "cancelled_appointments": cancelled_count,
-        },
+        "stats": stats,
         "next_appointment": next_data,
         "recent_appointments": recent_list,
     }, status=status.HTTP_200_OK)
 
 
+def patient_overview_health(request, patient):
+    documents = list(MedicalDocument.objects.filter(patient=patient, is_archived=False)
+        .order_by("-created_at", "-pk").values("id", "title", "category", "created_at")[:3])
+    prescriptions = list(Prescription.objects.filter(patient=patient).order_by("-created_at", "-pk")
+        .values("id", "prescribed_date", "created_at", "organization__name", "doctor__user__first_name",
+                "doctor__user__last_name", "doctor__user__username")[:3])
+    for prescription in prescriptions:
+        first = prescription.pop("doctor__user__first_name")
+        last = prescription.pop("doctor__user__last_name")
+        username = prescription.pop("doctor__user__username")
+        prescription["doctor_name"] = f"{first} {last}".strip() or username
+        prescription["organization_name"] = prescription.pop("organization__name")
+    latest_vitals = PatientVitals.objects.filter(patient=patient).order_by("-recorded_at", "-pk").values(
+        "systolic_bp", "diastolic_bp", "heart_rate", "temperature", "oxygen_saturation", "recorded_at",
+    ).first()
+    latest_consultation = ConsultationNote.objects.filter(patient=patient).order_by("-created_at", "-pk").values(
+        "id", "created_at",
+    ).first()
+    active_grants = active_vault_grants(DoctorAccessPermission.objects.filter(patient=patient)).count()
+    log_audit_event(action=AuditLog.Action.CLINICAL_RECORD_VIEW, actor=patient,
+                    target_model="HealthVault", target_id=str(patient.pk), request=request,
+                    details={"view": "patient_overview"})
+    return {
+        "recent_documents": documents, "recent_prescriptions": prescriptions,
+        "latest_vitals": latest_vitals, "latest_consultation": latest_consultation,
+        "active_grants": active_grants,
+    }
+
+
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def patient_appointments(request):
@@ -4405,13 +3640,8 @@ def patient_appointments(request):
     )
 
     status_filter = request.query_params.get("status", "").upper().strip()
-    today = timezone.localdate()
-
     if status_filter == "UPCOMING":
-        appointments = appointments.filter(
-            appointment_date__gte=today,
-            status__in=[Appointment.Status.PENDING, Appointment.Status.CONFIRMED],
-        )
+        appointments = appointments.filter(upcoming_filter())
     elif status_filter in Appointment.Status.values:
         appointments = appointments.filter(status=status_filter)
 
@@ -4446,6 +3676,7 @@ def patient_appointments(request):
             "home_address": app.home_address if app.visit_type == Appointment.VisitType.HOME else "",
             "status": app.status,
             "created_at": app.created_at.isoformat(),
+            **appointment_time_data(app),
         })
 
     return Response({
@@ -4455,6 +3686,7 @@ def patient_appointments(request):
     }, status=status.HTTP_200_OK)
 
 
+@never_cache
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def patient_cancel_appointment(request, appointment_id):
@@ -4465,19 +3697,23 @@ def patient_cancel_appointment(request, appointment_id):
 
     try:
         with transaction.atomic():
-            appointment = (
-                Appointment.objects.select_for_update()
-                .filter(id=appointment_id, patient=patient)
-                .first()
-            )
+            appointments = Appointment.objects.filter(id=appointment_id, patient=patient)
+            doctor_user_id = appointments.values_list("doctor__user_id", flat=True).first()
+            if doctor_user_id is None:
+                return Response({"error": "Appointment not found or access denied."}, status=404)
+            accounts = lock_schedule_accounts(doctor_user_id, patient.pk)
+            patient = accounts.get(patient.pk)
+            if not patient or not patient.is_active or patient.role != User.Role.PATIENT:
+                return Response({"error": "Only active patient accounts can cancel appointments."}, status=403)
+            appointment = appointments.select_related("organization", "doctor").select_for_update(of=("self",)).first()
 
-            if appointment is None:
+            if appointment is None or appointment.doctor.user_id != doctor_user_id:
                 return Response(
                     {"error": "Appointment not found or access denied."},
                     status=status.HTTP_404_NOT_FOUND,
                 )
 
-            if appointment.status not in [Appointment.Status.PENDING, Appointment.Status.CONFIRMED]:
+            if appointment.status not in ACTIVE_APPOINTMENTS:
                 return Response(
                     {
                         "error": f"Cannot cancel an appointment with status {appointment.status}.",
@@ -4486,10 +3722,11 @@ def patient_cancel_appointment(request, appointment_id):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-            appointment.status = Appointment.Status.CANCELLED
-            appointment.save(update_fields=["status", "updated_at"])
+            cancel_locked_appointment(appointment, patient, [doctor_user_id], request=request, future_only=True)
 
-    except Exception:
+    except SchedulingError as error:
+        return Response({"error": str(error)}, status=error.status)
+    except DatabaseError:
         logger.exception("Could not cancel patient appointment.")
         return Response(
             {"error": "Could not cancel appointment. Please retry."},
@@ -4552,67 +3789,20 @@ def patient_profile(request):
 # ==========================================
 
 def get_authenticated_nurse(request):
-    """
-    Authenticate a nurse using Supabase Bearer token.
-    Returns (nurse_profile, nurse_memberships, error_response).
-    """
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    user, error_response = get_active_local_user(request, User.Role.NURSE)
+    if error_response:
+        return None, None, error_response
+    nurse = NurseProfile.objects.select_related("user").filter(user=user, is_verified=True).first()
+    if nurse is None:
         return None, None, Response(
-            {"error": "Authentication required. Please log in."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    access_token = auth_header.split(" ", 1)[1].strip()
-    if not access_token:
-        return None, None, Response(
-            {"error": "Missing access token."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    try:
-        auth_user = get_supabase_user(access_token)
-    except Exception:
-        logger.warning("Nurse authentication failed.", exc_info=True)
-        return None, None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    if auth_user is None:
-        return None, None, Response(
-            {"error": "Invalid or expired login session."},
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
-
-    User = get_user_model()
-    nurse_user = User.objects.filter(
-        supabase_uid=auth_user.id,
-        role=User.Role.NURSE,
-    ).first()
-
-    if nurse_user is None:
-        return None, None, Response(
-            {"error": "Nurse account not found."},
+            {"error": "Verified nurse profile not found."},
             status=status.HTTP_403_FORBIDDEN,
         )
-
-    nurse_profile = getattr(nurse_user, "nurse_profile", None)
-    if nurse_profile is None:
-        return None, None, Response(
-            {"error": "Nurse profile not initialized."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
-    memberships = OrganizationMembership.objects.filter(
-        user=nurse_user,
-        role=OrganizationMembership.MembershipRole.NURSE,
-        is_active=True,
-    ).select_related("organization")
-
-    return nurse_profile, memberships, None
+    memberships = active_clinician_memberships(user, User.Role.NURSE).select_related("organization")
+    return nurse, memberships, None
 
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def nurse_overview(request):
@@ -4623,24 +3813,18 @@ def nurse_overview(request):
     if error_response:
         return error_response
 
-    org_ids = [m.organization_id for m in memberships]
     today = timezone.localdate()
-
-    # Active care tasks for this nurse's organizations
-    tasks = CareTask.objects.filter(
-        organization_id__in=org_ids
-    ).select_related("appointment", "organization", "department")
-
-    assigned_to_me = tasks.filter(assigned_nurse=nurse)
-    pending_tasks = tasks.filter(status=CareTask.Status.PENDING)
-    completed_today = tasks.filter(status=CareTask.Status.COMPLETED, updated_at__date=today)
-
-    # Today's appointments requiring care support
+    tasks = nurse_assigned_tasks(nurse).select_related("appointment", "organization", "department")
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    if organization_id is not None:
+        tasks = tasks.filter(organization_id=organization_id)
+        memberships = memberships.filter(organization_id=organization_id)
     today_appointments = Appointment.objects.filter(
-        organization_id__in=org_ids,
+        pk__in=tasks.values("appointment_id"),
         appointment_date=today,
-        status__in=[Appointment.Status.CONFIRMED, Appointment.Status.PENDING],
-    ).select_related("doctor", "doctor__user", "organization")[:5]
+    ).select_related("doctor__user", "organization")
 
     tasks_list = []
     for t in tasks.order_by("-created_at")[:6]:
@@ -4657,7 +3841,7 @@ def nurse_overview(request):
         })
 
     today_list = []
-    for a in today_appointments:
+    for a in today_appointments[:5]:
         today_list.append({
             "id": a.id,
             "patient_name": a.patient_name,
@@ -4673,6 +3857,15 @@ def nurse_overview(request):
         {"id": m.organization.id, "name": m.organization.name, "type": m.organization.organization_type}
         for m in memberships
     ]
+    stats = tasks.aggregate(
+        total_assigned_tasks=Count("pk"),
+        pending_tasks=Count("pk", filter=Q(status=CareTask.Status.PENDING)),
+        in_progress_tasks=Count("pk", filter=Q(status=CareTask.Status.IN_PROGRESS)),
+        completed_tasks=Count("pk", filter=Q(status=CareTask.Status.COMPLETED)),
+        completed_today=Count("pk", filter=Q(status=CareTask.Status.COMPLETED, updated_at__date=today)),
+        assigned_patients=Count("appointment__patient_id", distinct=True),
+    )
+    stats["active_patients_today"] = today_appointments.count()
 
     return Response({
         "nurse": {
@@ -4685,31 +3878,31 @@ def nurse_overview(request):
             "is_verified": nurse.is_verified,
         },
         "organizations": orgs_info,
-        "stats": {
-            "total_assigned_tasks": assigned_to_me.count(),
-            "pending_tasks": pending_tasks.count(),
-            "completed_today": completed_today.count(),
-            "active_patients_today": today_appointments.count(),
-        },
+        "stats": stats,
         "recent_tasks": tasks_list,
         "today_patients": today_list,
     }, status=status.HTTP_200_OK)
 
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def nurse_assignments(request):
     """
     List care tasks for the nurse's organizations with status filter.
     """
-    nurse, memberships, error_response = get_authenticated_nurse(request)
+    nurse, _, error_response = get_authenticated_nurse(request)
     if error_response:
         return error_response
 
-    org_ids = [m.organization_id for m in memberships]
-    tasks = CareTask.objects.filter(
-        organization_id__in=org_ids
-    ).select_related("appointment", "organization", "department").order_by("-created_at")
+    tasks = nurse_assigned_tasks(nurse).select_related(
+        "appointment__doctor__user", "organization", "department"
+    ).order_by("-created_at")
+    organization_id, error = clinician_organization(request)
+    if error is not None:
+        return error
+    if organization_id is not None:
+        tasks = tasks.filter(organization_id=organization_id)
 
     status_filter = request.query_params.get("status", "").strip().upper()
     if status_filter in CareTask.Status.values:
@@ -4720,8 +3913,16 @@ def nurse_assignments(request):
         results.append({
             "id": t.id,
             "appointment_id": t.appointment_id,
+            "patient_id": t.appointment.patient_id,
+            "organization_id": t.organization_id,
+            "appointment_date": t.appointment.appointment_date,
+            "appointment_time": t.appointment.start_time.strftime("%H:%M"),
+            "doctor_name": t.appointment.doctor.user.get_full_name() or t.appointment.doctor.user.username,
             "patient_name": t.patient_name or (t.appointment.patient_name if t.appointment else "Patient"),
             "task_description": t.task_description,
+            "instructions": t.instructions or t.task_description,
+            "priority": t.priority,
+            "reviewed_at": t.reviewed_at,
             "status": t.status,
             "organization_name": t.organization.name,
             "department_name": t.department.name if t.department else "Outpatient Dept",
@@ -4738,46 +3939,78 @@ def nurse_assignments(request):
     }, status=status.HTTP_200_OK)
 
 
+@never_cache
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def nurse_task_update(request, task_id):
-    """
-    Update care task status and record vitals / nursing notes.
-    """
-    nurse, memberships, error_response = get_authenticated_nurse(request)
+    """Update an already assigned task attached to an authorized encounter."""
+    nurse, _, error_response = get_authenticated_nurse(request)
     if error_response:
         return error_response
 
-    org_ids = [m.organization_id for m in memberships]
-    task = CareTask.objects.filter(id=task_id, organization_id__in=org_ids).first()
-    if task is None:
-        return Response(
-            {"error": "Care task not found or outside your authorized organizations."},
-            status=status.HTTP_404_NOT_FOUND,
-        )
-
     data = request.data
-    new_status = data.get("status", "").strip().upper()
-    if new_status:
-        if new_status not in CareTask.Status.values:
+    if not isinstance(data, Mapping):
+        return Response({"error": "Expected a task update object."}, status=status.HTTP_400_BAD_REQUEST)
+    task_status = data.get("status")
+    if task_status is not None:
+        if not isinstance(task_status, str) or task_status.strip().upper() not in CareTask.Status.values:
+            return Response({"error": "Invalid task status."}, status=status.HTTP_400_BAD_REQUEST)
+        task_status = task_status.strip().upper()
+    if "vitals" in data and not isinstance(data["vitals"], dict):
+        return Response({"error": "Task vitals must be an object."}, status=status.HTTP_400_BAD_REQUEST)
+    if "notes" in data and not isinstance(data["notes"], str):
+        return Response({"error": "Task notes must be text."}, status=status.HTTP_400_BAD_REQUEST)
+
+    tasks = nurse_assigned_tasks(nurse).filter(pk=task_id, appointment__patient__is_active=True)
+    for supplied in (request.query_params, data):
+        context = ClinicalContextSerializer(data=supplied)
+        if not context.is_valid():
+            return invalid_clinical_payload(context)
+        tasks = tasks.filter(**{
+            "appointment__patient_id" if field == "patient_id" else field: value
+            for field, value in context.validated_data.items()
+        })
+    with transaction.atomic():
+        encounter = Appointment.objects.select_for_update(of=("self",)).filter(
+            pk__in=tasks.values("appointment_id"),
+        ).select_related("organization", "doctor").first()
+        task = tasks.select_for_update(of=("self",)).filter(appointment=encounter).first() if encounter else None
+        if task is None:
             return Response(
-                {"error": f"Invalid status. Choose from: {CareTask.Status.values}"},
-                status=status.HTTP_400_BAD_REQUEST,
+                {"error": "Care task not found or outside your authorized organizations or assignments."},
+                status=status.HTTP_404_NOT_FOUND,
             )
-        task.status = new_status
+        if encounter.home_care_managed:
+            from .homecare_clinical import may_write_appointment
 
-    if "vitals" in data and isinstance(data["vitals"], dict):
-        current_vitals = task.vitals or {}
-        current_vitals.update(data["vitals"])
-        task.vitals = current_vitals
-
-    if "notes" in data:
-        note_text = str(data["notes"]).strip()
-        if note_text:
-            task.notes = (task.notes + f"\n[{timezone.localtime().strftime('%H:%M')}] " if task.notes else "") + note_text
-
-    task.assigned_nurse = nurse
-    task.save()
+            if not may_write_appointment(encounter, nurse.user):
+                return clinical_access_denied(request, nurse.user, encounter.patient_id)
+            if "vitals" in data:
+                return Response({"error": "Use structured encounter vitals for Home Care."}, status=400)
+        was_completed = task.status == CareTask.Status.COMPLETED
+        if was_completed and task_status not in (None, CareTask.Status.COMPLETED):
+            return Response({"error": "A completed task cannot be reopened."}, status=status.HTTP_409_CONFLICT)
+        if task.reviewed_at is not None and ("vitals" in data or data.get("notes", "").strip()):
+            return Response({"error": "A reviewed task cannot be edited."}, status=status.HTTP_409_CONFLICT)
+        if task_status is not None:
+            task.status = task_status
+        if "vitals" in data:
+            task.vitals = {**(task.vitals or {}), **data["vitals"]}
+        if "notes" in data and data["notes"].strip():
+            note = data["notes"].strip()
+            task.notes = f"{task.notes}\n[{timezone.localtime():%H:%M}] {note}" if task.notes else note
+        task.save(update_fields=["status", "vitals", "notes", "updated_at"])
+        if not was_completed and task.status == CareTask.Status.COMPLETED:
+            log_audit_event(
+                action=AuditLog.Action.CARE_TASK_COMPLETE,
+                actor=nurse.user,
+                organization=encounter.organization,
+                target_model="CareTask",
+                target_id=str(task.pk),
+                request=request,
+                details={"patient_id": encounter.patient_id, "appointment_id": encounter.pk},
+            )
+            notify(encounter.doctor.user_id, "TASK_COMPLETED", encounter.pk, task.pk)
 
     return Response({
         "message": "Care task updated successfully.",
@@ -4786,8 +4019,8 @@ def nurse_task_update(request, task_id):
             "status": task.status,
             "vitals": task.vitals,
             "notes": task.notes,
-        }
-    }, status=status.HTTP_200_OK)
+        },
+    })
 
 
 @api_view(["GET"])
@@ -4876,6 +4109,65 @@ def nurse_profile(request):
 # DIGITAL PRESCRIPTION MANAGEMENT
 # ==========================================
 
+def invalid_clinical_payload(serializer):
+    return Response(
+        {"error": "Invalid request data.", "fields": serializer.errors},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
+def clinical_access_denied(request, actor, patient_id):
+    log_audit_event(
+        action=AuditLog.Action.UNAUTHORIZED_ACCESS_ATTEMPT,
+        actor=actor,
+        target_model="Patient",
+        target_id=str(patient_id) if patient_id else "",
+        request=request,
+        details={"reason": "No authorized clinical care relationship for this operation"},
+    )
+    return Response(
+        {"error": "Access denied: an authorized care relationship and organization membership are required."},
+        status=status.HTTP_403_FORBIDDEN,
+    )
+
+
+def resolve_clinical_appointment(request, actor, appointments, context, *, task_supplied=False):
+    """Resolve and lock one eligible encounter, applying every supplied reference."""
+    appointment_id = context.get("appointment_id")
+    patient_id = context.get("patient_id")
+    organization_id = context.get("organization_id")
+    if not appointment_id and not task_supplied and not (patient_id and organization_id):
+        return None, Response(
+            {"error": "Provide an appointment or both patient and organization."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+    appointments = appointments.filter(patient__is_active=True)
+    if appointment_id is not None:
+        appointments = appointments.filter(pk=appointment_id)
+    if patient_id is not None:
+        appointments = appointments.filter(patient_id=patient_id)
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
+    locked_ids = list(appointments.select_for_update(of=("self",)).order_by("pk").values_list("pk", flat=True)[:2])
+    matches = list(appointments.filter(pk__in=locked_ids).select_related("patient", "organization").order_by("pk"))
+    if not matches:
+        return None, clinical_access_denied(request, actor, patient_id)
+    if len(matches) > 1:
+        return None, Response(
+            {"error": "Select the specific appointment for this encounter."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    appointment = matches[0]
+    if appointment.home_care_managed:
+        from .homecare_clinical import may_write_appointment
+
+        if not may_write_appointment(appointment, actor):
+            return None, clinical_access_denied(request, actor, patient_id)
+    return appointment, None
+
+
+@never_cache
 @api_view(["POST", "GET"])
 @permission_classes([AllowAny])
 def doctor_prescriptions(request):
@@ -4885,10 +4177,15 @@ def doctor_prescriptions(request):
     doctor, error_response = get_authenticated_doctor(request)
     if error_response:
         return error_response
+    context = ClinicalContextSerializer(data=request.query_params)
+    if not context.is_valid():
+        return invalid_clinical_payload(context)
 
     if request.method == "GET":
-        prescriptions = Prescription.objects.filter(
-            doctor=doctor
+        prescriptions = records_in_care_encounters(
+            Prescription.objects.filter(doctor=doctor, **context.validated_data),
+            doctor_care_appointments(doctor),
+            include_unlinked=True,
         ).select_related("patient", "organization").order_by("-created_at")
 
         results = []
@@ -4912,68 +4209,45 @@ def doctor_prescriptions(request):
             "prescriptions": results,
         }, status=status.HTTP_200_OK)
 
-    # POST: CREATE NEW PRESCRIPTION
-    data = request.data
-    diagnosis = str(data.get("diagnosis", "")).strip()
-    medicines = data.get("medicines", [])
-    instructions = str(data.get("instructions", "")).strip()
-    organization_id = data.get("organization_id")
-    patient_id = data.get("patient_id")
-    appointment_id = data.get("appointment_id")
-    patient_name = str(data.get("patient_name", "")).strip()
-
-    if not diagnosis:
-        return Response({"error": "Diagnosis is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-    if not medicines or not isinstance(medicines, list):
-        return Response({"error": "Medicines list is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-    organization = None
-    if organization_id:
-        organization = Organization.objects.filter(id=organization_id).first()
-
-    if organization is None:
-        # Default to first active doctor organization
-        m = OrganizationMembership.objects.filter(
-            user=doctor.user,
-            role=OrganizationMembership.MembershipRole.DOCTOR,
-            is_active=True,
-        ).first()
-        organization = m.organization if m else None
-
-    if organization is None:
-        return Response({"error": "Doctor has no active organization membership."}, status=status.HTTP_400_BAD_REQUEST)
-
-    User = get_user_model()
-    patient_user = None
-    if patient_id:
-        patient_user = User.objects.filter(id=patient_id).first()
-
-    if patient_user is None and appointment_id:
-        appt = Appointment.objects.filter(id=appointment_id).first()
-        if appt:
-            patient_user = appt.patient
-            if not patient_name:
-                patient_name = appt.patient_name
-
-    if patient_user is None:
-        # Fallback to first patient or create a dummy link
-        patient_user = User.objects.filter(role=User.Role.PATIENT).first()
-
-    if patient_user is None:
-        return Response({"error": "Valid patient account required."}, status=status.HTTP_400_BAD_REQUEST)
-
-    prescription = Prescription.objects.create(
-        doctor=doctor,
-        patient=patient_user,
-        organization=organization,
-        appointment_id=appointment_id if appointment_id else None,
-        patient_name=patient_name or patient_user.get_full_name(),
-        diagnosis=diagnosis,
-        medicines=medicines,
-        instructions=instructions,
-        prescribed_date=timezone.localdate(),
-    )
+    payload = PrescriptionWriteSerializer(data=request.data)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    data = payload.validated_data
+    for field, value in context.validated_data.items():
+        if field in data and data[field] != value:
+            return clinical_access_denied(request, doctor.user, data.get("patient_id"))
+        data[field] = value
+    with transaction.atomic():
+        appointment, error = resolve_clinical_appointment(
+            request, doctor.user, doctor_care_appointments(doctor), data
+        )
+        if error is not None:
+            return error
+        organization = appointment.organization
+        prescription = Prescription.objects.create(
+            doctor=doctor,
+            patient=appointment.patient,
+            organization=organization,
+            appointment=appointment,
+            patient_name=appointment.patient_name or appointment.patient.get_full_name(),
+            diagnosis=data["diagnosis"],
+            medicines=data["medicines"],
+            instructions=data["instructions"],
+        )
+        log_audit_event(
+            action=AuditLog.Action.PRESCRIPTION_ISSUE,
+            actor=doctor.user,
+            organization=organization,
+            target_model="Prescription",
+            target_id=str(prescription.id),
+            request=request,
+            details={
+                "patient_id": appointment.patient_id,
+                "appointment_id": appointment.id,
+                "medicine_count": len(prescription.medicines),
+            },
+        )
+        notify(appointment.patient_id, "PRESCRIPTION_ISSUED", appointment.pk, prescription.pk)
 
     return Response({
         "message": "Prescription created successfully.",
@@ -5002,7 +4276,9 @@ def patient_prescriptions(request):
 
     prescriptions = Prescription.objects.filter(
         patient=patient
-    ).select_related("doctor", "doctor__user", "organization").order_by("-created_at")
+    ).select_related("doctor", "doctor__user", "organization").annotate(
+        home_care_visit_id=F("appointment__home_care_visit__pk"),
+    ).order_by("-created_at")
 
     results = []
     for p in prescriptions:
@@ -5016,6 +4292,8 @@ def patient_prescriptions(request):
             "instructions": p.instructions,
             "prescribed_date": str(p.prescribed_date),
             "created_at": p.created_at.strftime("%Y-%m-%d %H:%M"),
+            "appointment": p.appointment_id,
+            "home_care_visit_id": p.home_care_visit_id,
         })
 
     return Response({
@@ -5029,48 +4307,125 @@ def patient_prescriptions(request):
 # SUPERADMIN VERIFICATION & STATS
 # ==========================================
 
+ADMIN_AUDIT_ACTIONS = {
+    "ACCOUNT_ACTIVATE": "Account activated",
+    "ACCOUNT_DEACTIVATE": "Account deactivated",
+    "PROFESSIONAL_VERIFY": "Professional verified",
+    "PROFESSIONAL_UNVERIFY": "Professional verification removed",
+    "ORGANIZATION_APPLICATION_APPROVE": "Organization application approved",
+    "ORGANIZATION_APPLICATION_REJECT": "Organization application rejected",
+    "ORGANIZATION_ADMIN_PROVISION": "Organization administrator provisioned",
+    "ORGANIZATION_SUSPEND": "Organization suspended",
+    "ORGANIZATION_REACTIVATE": "Organization reactivated",
+}
+
+
+def record_admin_decision(action, admin, target_model, target_id, organization=None):
+    # Append inside the mutation transaction. Review reasons stay on the reviewed record.
+    AuditLog.objects.create(
+        action=action, actor=admin, actor_role=admin.role,
+        target_model=target_model, target_id=str(target_id), organization=organization,
+    )
+
+
+def admin_directory_search(queryset, request, *fields):
+    search = request.query_params.get("search", "").strip()[:200]
+    if not search:
+        return queryset
+    filters = Q()
+    for field in fields:
+        filters |= Q(**{f"{field}__icontains": search})
+    return queryset.filter(filters)
+
+
+def admin_page(queryset, request, default_size=25):
+    def positive_int(key, default, maximum):
+        try:
+            return min(max(1, int(request.query_params.get(key, default))), maximum)
+        except ValueError:
+            return default
+
+    page = positive_int("page", 1, 100_000)
+    size = positive_int("limit", default_size, 100)
+    offset = (page - 1) * size
+    results = list(queryset[offset:offset + size + 1])
+    return results[:size], {"page": page, "has_next": len(results) > size}
+
+
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def superadmin_stats(request):
     """
     Platform statistics for Super Admin dashboard.
     """
-    admin, error_response = get_authenticated_superadmin(request)
+    admin, error_response = require_platform(request, PlatformPermission.ANALYTICS)
     if error_response:
         return error_response
 
-    User = get_user_model()
+    organizations = Organization.objects.aggregate(
+        total_organizations=Count("pk"),
+        approved_organizations=Count("pk", filter=Q(verification_status=Organization.VerificationStatus.APPROVED)),
+    )
+    doctors = DoctorProfile.objects.aggregate(total_doctors=Count("pk"), verified_doctors=Count("pk", filter=Q(is_verified=True)))
+    nurses = NurseProfile.objects.aggregate(total_nurses=Count("pk"), verified_nurses=Count("pk", filter=Q(is_verified=True)))
+    accounts = User.objects.aggregate(
+        active_accounts=Count("pk", filter=Q(is_active=True)),
+        total_accounts=Count("pk"),
+        total_patients=Count("pk", filter=Q(role=User.Role.PATIENT)),
+    )
+    stories = HealthcareStory.objects.aggregate(
+        pending_stories=Count("pk", filter=Q(status=HealthcareStory.Status.PENDING_REVIEW, is_active=True)),
+        published_stories=Count("pk", filter=Q(status=HealthcareStory.Status.PUBLISHED, is_active=True)),
+    )
+    recent_accounts = [
+        {"id": user.pk, "name": user.get_full_name() or user.username, "role": user.role, "date_joined": user.date_joined.isoformat()}
+        for user in User.objects.only("first_name", "last_name", "username", "role", "date_joined").order_by("-date_joined", "-id")[:5]
+    ]
     return Response({
-        "total_organizations": Organization.objects.count(),
-        "approved_organizations": Organization.objects.filter(verification_status=Organization.VerificationStatus.APPROVED).count(),
+        **organizations, **doctors, **nurses, **accounts, **stories,
         "pending_applications": OrganizationApplication.objects.filter(status=OrganizationApplication.Status.PENDING).count(),
-        "total_doctors": DoctorProfile.objects.count(),
-        "verified_doctors": DoctorProfile.objects.filter(is_verified=True).count(),
-        "total_nurses": NurseProfile.objects.count(),
-        "verified_nurses": NurseProfile.objects.filter(is_verified=True).count(),
-        "total_patients": User.objects.filter(role=User.Role.PATIENT).count(),
         "total_appointments": Appointment.objects.count(),
+        "recent_accounts": recent_accounts,
     }, status=status.HTTP_200_OK)
 
 
+@never_cache
 @api_view(["GET"])
 @permission_classes([AllowAny])
 def superadmin_users(request):
     """
     List platform users with optional role filtering.
     """
-    admin, error_response = get_authenticated_superadmin(request)
+    admin, error_response = require_platform(request, PlatformPermission.ACCOUNTS)
     if error_response:
         return error_response
 
-    User = get_user_model()
-    users = User.objects.all().order_by("-date_joined")
+    users = User.objects.only(
+        "first_name", "last_name", "username", "email", "role", "phone_number",
+        "is_active", "is_staff", "is_superuser", "date_joined",
+    ).order_by("-date_joined", "-id")
     role_filter = request.query_params.get("role", "").strip().upper()
     if role_filter in User.Role.values:
         users = users.filter(role=role_filter)
 
+    active_filter = request.query_params.get("status", "").strip().upper()
+    if active_filter not in ("", "ACTIVE", "INACTIVE"):
+        return Response({"error": "Invalid account status."}, status=400)
+    if active_filter:
+        users = users.filter(is_active=active_filter == "ACTIVE")
+    users = admin_directory_search(users, request, "first_name", "last_name", "username", "email")
+    users, page = admin_page(users, request, default_size=50)
+    affiliations = {}
+    memberships = OrganizationMembership.objects.filter(user_id__in=[user.pk for user in users]).order_by("organization__name", "id")
+    for row in memberships.values("user_id", "organization_id", "organization__name", "role", "is_active"):
+        affiliations.setdefault(row["user_id"], []).append({
+            "id": row["organization_id"], "name": row["organization__name"],
+            "role": row["role"], "is_active": row["is_active"],
+        })
+
     results = []
-    for u in users[:50]:
+    for u in users:
         results.append({
             "id": u.id,
             "name": u.get_full_name() or u.username,
@@ -5079,9 +4434,87 @@ def superadmin_users(request):
             "phone_number": u.phone_number,
             "is_active": u.is_active,
             "date_joined": u.date_joined.strftime("%Y-%m-%d"),
+            "can_manage_status": can_manage_account_status(admin, u),
+            "organizations": affiliations.get(u.pk, []),
         })
 
-    return Response({"count": len(results), "users": results}, status=status.HTTP_200_OK)
+    return Response({"count": len(results), "users": results, **page}, status=status.HTTP_200_OK)
+
+
+def can_manage_account_status(admin, user):
+    return user.pk != admin.pk and user.role != User.Role.SUPER_ADMIN and not user.is_staff and not user.is_superuser
+
+
+@api_view(["PATCH"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def superadmin_user_status(request, user_id):
+    admin, error_response = require_platform(request, PlatformPermission.ACCOUNTS, lock=True)
+    if error_response:
+        return error_response
+
+    if not isinstance(request.data, Mapping):
+        return Response({"error": "Provide an account status."}, status=400)
+    desired = request.data.get("is_active")
+    if type(desired) is not bool:
+        return Response({"error": "is_active must be true or false."}, status=400)
+    user = User.objects.select_for_update().filter(pk=user_id).first()
+    if user is None:
+        return Response({"error": "Account not found."}, status=404)
+    if not can_manage_account_status(admin, user):
+        return Response({"error": "This account's access cannot be changed here."}, status=403)
+    expected = request.data.get("expected_is_active", user.is_active)
+    if type(expected) is not bool:
+        return Response({"error": "Expected account status must be true or false."}, status=400)
+    if user.is_active != expected:
+        return Response({"error": "The account status changed. Reload the account before reviewing."}, status=409)
+    if user.is_active != desired:
+        user.is_active = desired
+        user.save(update_fields=["is_active"])
+        record_admin_decision("ACCOUNT_ACTIVATE" if desired else "ACCOUNT_DEACTIVATE", admin, "User", user.pk)
+    text = "Account activated." if desired else "Account deactivated."
+    return Response({"message": text, "user_id": user.pk, "is_active": user.is_active})
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def superadmin_professionals(request):
+    _, error_response = require_platform(request, PlatformPermission.VERIFICATION)
+    if error_response:
+        return error_response
+
+    role = request.query_params.get("role", "DOCTOR").strip().upper()
+    profiles = {User.Role.DOCTOR: DoctorProfile, User.Role.NURSE: NurseProfile}.get(role)
+    if profiles is None:
+        return Response({"error": "Select doctor or nurse."}, status=400)
+    verification = request.query_params.get("status", "").strip().upper()
+    if verification not in ("", "VERIFIED", "UNVERIFIED"):
+        return Response({"error": "Invalid professional verification status."}, status=400)
+    fields = ["qualification", "license_number", "experience_years", "is_verified", "user__first_name",
+              "user__last_name", "user__username", "user__email", "user__is_active"]
+    if role == User.Role.DOCTOR:
+        fields.append("specialization")
+    queryset = profiles.objects.filter(user__role=role).select_related("user").only(*fields).order_by("user__last_name", "user__first_name", "id")
+    if verification:
+        queryset = queryset.filter(is_verified=verification == "VERIFIED")
+    searchable = ["user__first_name", "user__last_name", "user__email", "qualification", "license_number"]
+    if role == User.Role.DOCTOR:
+        searchable.append("specialization")
+    queryset = admin_directory_search(queryset, request, *searchable)
+    queryset, page = admin_page(queryset, request)
+    results = [{
+        "id": profile.pk,
+        "name": profile.user.get_full_name() or profile.user.username,
+        "email": profile.user.email,
+        "qualification": profile.qualification,
+        "specialization": getattr(profile, "specialization", ""),
+        "license_number": profile.license_number,
+        "experience_years": profile.experience_years,
+        "is_verified": profile.is_verified,
+        "is_active": profile.user.is_active,
+    } for profile in queryset]
+    return Response({"count": len(results), "role": role, "professionals": results, **page})
 
 
 @api_view(["POST"])
@@ -5090,22 +4523,7 @@ def superadmin_verify_doctor(request, doctor_id):
     """
     Verify or unverify a doctor profile.
     """
-    admin, error_response = get_authenticated_superadmin(request)
-    if error_response:
-        return error_response
-
-    doctor = DoctorProfile.objects.filter(id=doctor_id).first()
-    if doctor is None:
-        return Response({"error": "Doctor not found."}, status=status.HTTP_404_NOT_FOUND)
-
-    doctor.is_verified = not doctor.is_verified
-    doctor.save(update_fields=["is_verified"])
-
-    return Response({
-        "message": f"Doctor verification status updated to {doctor.is_verified}.",
-        "doctor_id": doctor.id,
-        "is_verified": doctor.is_verified,
-    }, status=status.HTTP_200_OK)
+    return superadmin_set_professional_verification(request, DoctorProfile, "Doctor", doctor_id)
 
 
 @api_view(["POST"])
@@ -5114,19 +4532,1703 @@ def superadmin_verify_nurse(request, nurse_id):
     """
     Verify or unverify a nurse profile.
     """
-    admin, error_response = get_authenticated_superadmin(request)
+    return superadmin_set_professional_verification(request, NurseProfile, "Nurse", nurse_id)
+
+
+@transaction.atomic
+def superadmin_set_professional_verification(request, model, label, profile_id):
+    admin, error_response = require_platform(request, PlatformPermission.VERIFICATION, lock=True)
     if error_response:
         return error_response
 
-    nurse = NurseProfile.objects.filter(id=nurse_id).first()
-    if nurse is None:
-        return Response({"error": "Nurse not found."}, status=status.HTTP_404_NOT_FOUND)
+    if not isinstance(request.data, Mapping):
+        return Response({"error": "Provide a verification status."}, status=400)
+    profile = model.objects.select_for_update().filter(pk=profile_id, user__role=label.upper()).first()
+    if profile is None:
+        return Response({"error": f"{label} not found."}, status=404)
+    desired = request.data.get("is_verified", not profile.is_verified)
+    expected = request.data.get("expected_is_verified", profile.is_verified)
+    if type(desired) is not bool or type(expected) is not bool:
+        return Response({"error": "Verification statuses must be true or false."}, status=400)
+    if profile.is_verified != expected:
+        return Response({"error": "The verification status changed. Reload the profile before reviewing."}, status=409)
+    if profile.is_verified != desired:
+        profile.is_verified = desired
+        profile.save(update_fields=["is_verified"])
+        record_admin_decision("PROFESSIONAL_VERIFY" if desired else "PROFESSIONAL_UNVERIFY", admin, model.__name__, profile.pk)
+    return Response({
+        "message": f"{label} marked {'verified' if desired else 'unverified'}.",
+        f"{label.lower()}_id": profile.pk,
+        "is_verified": profile.is_verified,
+    })
 
-    nurse.is_verified = not nurse.is_verified
-    nurse.save(update_fields=["is_verified"])
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def superadmin_organization_directory(request):
+    _, error_response = require_platform(request, PlatformPermission.VERIFICATION)
+    if error_response:
+        return error_response
+
+    status_filter = request.query_params.get("status", "").strip().upper()
+    if status_filter and status_filter not in Organization.VerificationStatus.values:
+        return Response({"error": "Invalid organization status."}, status=400)
+    organizations = Organization.objects.select_related("application", "application__reviewed_by").order_by("name", "id")
+    if status_filter:
+        organizations = organizations.filter(verification_status=status_filter)
+    organizations = admin_directory_search(organizations, request, "name", "city", "registration_number")
+    organizations, page = admin_page(organizations, request)
+    results = []
+    for org in organizations:
+        application = getattr(org, "application", None)
+        results.append({
+            "id": org.pk, "name": org.name, "organization_type": org.organization_type,
+            "registration_number": org.registration_number, "email": org.email, "phone_number": org.phone_number,
+            "address_line": org.address_line, "city": org.city, "state": org.state, "postal_code": org.postal_code,
+            "verification_status": org.verification_status,
+            "verification_document_url": application.verification_document_url if application else "",
+            "reviewed_at": application.reviewed_at.isoformat() if application and application.reviewed_at else None,
+            "reviewed_by": application.reviewed_by.get_full_name() if application and application.reviewed_by else None,
+        })
+    return Response({"count": len(results), "organizations": results, **page})
+
+
+@api_view(["POST", "PATCH"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def superadmin_organization_status(request, organization_id):
+    """
+    Super Admin endpoint to suspend or reactivate an organization.
+    """
+    admin, error_response = require_platform(request, PlatformPermission.VERIFICATION, lock=True)
+    if error_response:
+        return error_response
+    if not isinstance(request.data, Mapping):
+        return Response({"error": "Provide an organization status action."}, status=400)
+
+    org = Organization.objects.select_for_update().filter(id=organization_id).first()
+    if not org:
+        return Response({"error": "Organization not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    action = str(request.data.get("action", "")).upper().strip()
+    expected = request.data.get("expected_status", org.verification_status)
+    if expected != org.verification_status:
+        return Response({"error": "The organization status changed. Reload the directory."}, status=409)
+    if org.verification_status not in (Organization.VerificationStatus.APPROVED, Organization.VerificationStatus.SUSPENDED):
+        return Response({"error": "Only approved or suspended organizations are eligible for this change."}, status=409)
+    if action in ("SUSPEND", "SUSPENDED"):
+        if org.verification_status != Organization.VerificationStatus.SUSPENDED:
+            org.verification_status = Organization.VerificationStatus.SUSPENDED
+            org.save(update_fields=["verification_status", "updated_at"])
+            record_admin_decision("ORGANIZATION_SUSPEND", admin, "Organization", org.pk, org)
+        return Response({
+            "message": f"Organization '{org.name}' has been suspended.",
+            "organization_id": org.id,
+            "verification_status": org.verification_status,
+        }, status=status.HTTP_200_OK)
+    elif action in ("ACTIVATE", "APPROVE", "APPROVED"):
+        if org.verification_status != Organization.VerificationStatus.APPROVED:
+            org.verification_status = Organization.VerificationStatus.APPROVED
+            org.save(update_fields=["verification_status", "updated_at"])
+            record_admin_decision("ORGANIZATION_REACTIVATE", admin, "Organization", org.pk, org)
+        return Response({
+            "message": f"Organization '{org.name}' has been activated/approved.",
+            "organization_id": org.id,
+            "verification_status": org.verification_status,
+        }, status=status.HTTP_200_OK)
+    else:
+        return Response({
+            "error": "Invalid action. Supported actions: SUSPEND, ACTIVATE."
+        }, status=status.HTTP_400_BAD_REQUEST)
+
+
+# ==========================================
+# PHASE 3: CLINICAL DATA & RECORD MANAGEMENT
+# ==========================================
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_clinical_records(request):
+    """
+    Returns the authenticated patient's complete clinical record history
+    including consultation notes, vital signs, and prescriptions.
+    Strictly isolated: Patients can never view other patients' records.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    home_reference = F("appointment__home_care_visit__pk")
+    consultation_notes = (
+        ConsultationNote.objects.filter(patient=patient)
+        .select_related("doctor__user", "organization", "patient")
+        .annotate(home_care_visit_id=home_reference)
+        .order_by("-created_at")
+    )
+    vitals = (
+        PatientVitals.objects.filter(patient=patient)
+        .select_related("recorded_by", "organization", "patient")
+        .annotate(home_care_visit_id=home_reference)
+        .order_by("-recorded_at")
+    )
+    prescriptions = (
+        Prescription.objects.filter(patient=patient)
+        .select_related("doctor", "doctor__user", "organization")
+        .annotate(home_care_visit_id=home_reference)
+        .order_by("-created_at")
+    )
+
+    notes_serializer = ConsultationNoteSerializer(consultation_notes, many=True)
+    vitals_serializer = PatientVitalsSerializer(vitals, many=True)
+    rx_serializer = PrescriptionSerializer(prescriptions, many=True)
+
+    def with_home_care(serializer):
+        return [
+            {**row, "home_care_visit_id": record.home_care_visit_id}
+            for row, record in zip(serializer.data, serializer.instance, strict=True)
+        ]
+
+    log_audit_event(
+        action=AuditLog.Action.CLINICAL_RECORD_VIEW,
+        actor=patient,
+        target_model="Patient",
+        target_id=str(patient.id),
+        request=request,
+        details={"record_type": "all_patient_clinical_records"},
+    )
 
     return Response({
-        "message": f"Nurse verification status updated to {nurse.is_verified}.",
-        "nurse_id": nurse.id,
-        "is_verified": nurse.is_verified,
+        "patient_id": patient.id,
+        "consultation_notes": with_home_care(notes_serializer),
+        "vitals": with_home_care(vitals_serializer),
+        "prescriptions": with_home_care(rx_serializer),
+        "counts": {
+            "notes": len(notes_serializer.data),
+            "vitals": len(vitals_serializer.data),
+            "prescriptions": len(rx_serializer.data),
+        },
     }, status=status.HTTP_200_OK)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def doctor_consultation_notes(request):
+    """Read own in-scope notes, or author a note for one authorized encounter."""
+    doctor, error_response = get_authenticated_doctor(request)
+    if error_response:
+        return error_response
+    appointments = doctor_care_appointments(doctor)
+
+    if request.method == "GET":
+        context = ClinicalContextSerializer(data=request.query_params)
+        if not context.is_valid():
+            return invalid_clinical_payload(context)
+        appointments = appointments.filter(**{
+            "pk" if field == "appointment_id" else field: value
+            for field, value in context.validated_data.items()
+        })
+        if context.validated_data and not appointments.exists():
+            return clinical_access_denied(request, doctor.user, context.validated_data.get("patient_id"))
+        notes = records_in_care_encounters(
+            ConsultationNote.objects.filter(doctor=doctor), appointments,
+            include_unlinked="appointment_id" not in context.validated_data,
+        ).select_related("patient", "doctor__user", "organization", "appointment").order_by("-created_at")
+        data = ConsultationNoteSerializer(notes, many=True).data
+        return Response({"doctor_id": doctor.id, "count": len(data), "notes": data})
+
+    payload = ConsultationWriteSerializer(data=request.data)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    data = payload.validated_data
+
+    with transaction.atomic():
+        appointment, error = resolve_clinical_appointment(request, doctor.user, appointments, data)
+        if error is not None:
+            return error
+        note = ConsultationNote.objects.create(
+            patient=appointment.patient,
+            doctor=doctor,
+            organization=appointment.organization,
+            appointment=appointment,
+            symptoms=data["symptoms"],
+            clinical_observations=data["clinical_observations"],
+            diagnosis=data["diagnosis"],
+            treatment_plan=data["treatment_plan"],
+            follow_up_date=data.get("follow_up_date"),
+        )
+        log_audit_event(
+            action=AuditLog.Action.CLINICAL_RECORD_CREATE,
+            actor=doctor.user,
+            organization=appointment.organization,
+            target_model="ConsultationNote",
+            target_id=str(note.id),
+            request=request,
+            details={"patient_id": appointment.patient_id, "appointment_id": appointment.id},
+        )
+        notify(appointment.patient_id, "MEDICAL_RECORD_UPDATED", appointment.pk, f"note:{note.pk}")
+    return Response(
+        {"message": "Consultation note recorded successfully.", "note": ConsultationNoteSerializer(note).data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def doctor_patient_records(request, patient_id):
+    """Read records in the doctor's authorized encounters with this patient."""
+    doctor, error_response = get_authenticated_doctor(request)
+    if error_response:
+        return error_response
+
+    context = ClinicalContextSerializer(data=request.query_params)
+    if not context.is_valid():
+        return invalid_clinical_payload(context)
+    filters = context.validated_data.copy()
+    if filters.pop("patient_id", patient_id) != patient_id:
+        return clinical_access_denied(request, doctor.user, patient_id)
+    appointment_id = filters.pop("appointment_id", None)
+    appointments = doctor_care_appointments(doctor).filter(patient_id=patient_id, **filters)
+    if appointment_id is not None:
+        appointments = appointments.filter(pk=appointment_id)
+    encounter = appointments.select_related("patient").first()
+    if encounter is None:
+        return clinical_access_denied(request, doctor.user, patient_id)
+    patient = encounter.patient
+
+    notes = records_in_care_encounters(
+        ConsultationNote.objects.filter(doctor=doctor), appointments,
+        include_unlinked=appointment_id is None,
+    ).select_related("patient", "doctor__user", "organization")
+    vitals = clinician_vital_records(
+        PatientVitals.objects.filter(patient=patient), appointments,
+        doctor_user_id=doctor.user_id, include_unlinked=appointment_id is None,
+    )
+    prescriptions = records_in_care_encounters(
+        Prescription.objects.filter(doctor=doctor), appointments,
+        include_unlinked=appointment_id is None,
+    ).select_related("patient", "doctor__user", "organization")
+
+    log_audit_event(
+        action=AuditLog.Action.CLINICAL_RECORD_VIEW,
+        actor=doctor.user,
+        target_model="Patient",
+        target_id=str(patient_id),
+        request=request,
+        details={"viewed_sections": ["notes", "vitals", "prescriptions"]},
+    )
+    return Response({
+        "patient": {
+            "id": patient.id,
+            "name": patient.get_full_name() or patient.username,
+            "email": patient.email,
+            "phone_number": patient.phone_number,
+        },
+        "consultation_notes": ConsultationNoteSerializer(notes, many=True).data,
+        "vitals": PatientVitalsSerializer(vitals, many=True).data,
+        "prescriptions": PrescriptionSerializer(prescriptions, many=True).data,
+    })
+
+
+def clinician_vital_records(records, appointments, *, doctor_user_id=None, include_unlinked=False):
+    linked = records_in_care_encounters(records, appointments)
+    if include_unlinked and doctor_user_id is not None:
+        own_legacy = records_in_care_encounters(
+            records.filter(appointment__isnull=True, recorded_by_id=doctor_user_id),
+            appointments,
+            include_unlinked=True,
+        )
+        linked = linked | own_legacy
+    return linked.select_related("patient", "recorded_by", "organization")
+
+
+@never_cache
+@api_view(["POST", "GET"])
+@permission_classes([AllowAny])
+def clinical_vitals(request):
+    """Patients read their own vitals; clinicians use authorized encounters and assignments."""
+    actor, error = get_active_local_user(request)
+    if error is not None:
+        return error
+    read = request.method == "GET"
+    context = VitalsContextSerializer(data=request.query_params if read else request.data)
+    if not context.is_valid():
+        return invalid_clinical_payload(context)
+    data = context.validated_data
+    if not read:
+        query_context = VitalsContextSerializer(data=request.query_params)
+        if not query_context.is_valid():
+            return invalid_clinical_payload(query_context)
+        for field, value in query_context.validated_data.items():
+            if field in data and data[field] != value:
+                return clinical_access_denied(request, actor, data.get("patient_id"))
+            data[field] = value
+    patient_id = data.get("patient_id")
+    organization_id = data.get("organization_id")
+    appointment_id = data.get("appointment_id")
+    task_id = data.get("care_task_id")
+
+    if actor.role == User.Role.PATIENT:
+        if not read or task_id is not None or (patient_id is not None and patient_id != actor.id):
+            return clinical_access_denied(request, actor, patient_id)
+        records = PatientVitals.objects.filter(patient=actor).select_related(
+            "patient", "recorded_by", "organization"
+        )
+        if organization_id is not None:
+            records = records.filter(organization_id=organization_id)
+        if appointment_id is not None:
+            records = records.filter(appointment_id=appointment_id)
+        return vitals_response(actor.id, records)
+
+    doctor = None
+    tasks = None
+    if actor.role == User.Role.DOCTOR and task_id is None:
+        doctor = DoctorProfile.objects.filter(user=actor, is_verified=True).first()
+    if doctor is not None:
+        appointments = doctor_care_appointments(doctor)
+    elif actor.role == User.Role.NURSE:
+        nurse = NurseProfile.objects.filter(user=actor, is_verified=True).first()
+        if nurse is None:
+            return clinical_access_denied(request, actor, patient_id)
+        tasks = nurse_assigned_tasks(nurse)
+        if task_id is not None:
+            tasks = tasks.filter(pk=task_id)
+        appointments = Appointment.objects.filter(pk__in=tasks.values("appointment_id"))
+    else:
+        return clinical_access_denied(request, actor, patient_id)
+
+    if read:
+        if patient_id is None:
+            return Response({"error": "patient_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+        appointments = appointments.filter(patient_id=patient_id)
+        if organization_id is not None:
+            appointments = appointments.filter(organization_id=organization_id)
+        if appointment_id is not None:
+            appointments = appointments.filter(pk=appointment_id)
+        if not appointments.exists():
+            return clinical_access_denied(request, actor, patient_id)
+        records = clinician_vital_records(
+            PatientVitals.objects.filter(patient_id=patient_id), appointments,
+            doctor_user_id=actor.id if doctor is not None else None,
+            include_unlinked=appointment_id is None,
+        )
+        return vitals_response(patient_id, records)
+
+    with transaction.atomic():
+        appointment, error = resolve_clinical_appointment(
+            request, actor, appointments, data, task_supplied=task_id is not None
+        )
+        if error is not None:
+            return error
+        task = None
+        if tasks is not None:
+            assigned = list(tasks.select_for_update(of=("self",)).filter(
+                appointment=appointment
+            ).order_by("pk")[:2])
+            if not assigned:
+                return clinical_access_denied(request, actor, appointment.patient_id)
+            if len(assigned) > 1:
+                return Response(
+                    {"error": "Select the care task for this encounter."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            task = assigned[0]
+
+        body = request.data
+        observations = PatientVitalsSerializer(data={
+            "patient": appointment.patient_id,
+            "organization": appointment.organization_id,
+            "appointment": appointment.id,
+            "recorded_by": actor.id,
+            "systolic_bp": body.get("systolic_bp"),
+            "diastolic_bp": body.get("diastolic_bp"),
+            "blood_pressure": body.get("blood_pressure") or (
+                f"{body['systolic_bp']}/{body['diastolic_bp']}"
+                if body.get("systolic_bp") and body.get("diastolic_bp") else ""
+            ),
+            "heart_rate": body.get("heart_rate", body.get("pulse")),
+            "temperature": body.get("temperature", body.get("temp")),
+            "oxygen_saturation": body.get("oxygen_saturation", body.get("spo2")),
+            "respiratory_rate": body.get("respiratory_rate"),
+            "blood_glucose_mg_dl": body.get("blood_glucose_mg_dl"),
+            "height": body.get("height"),
+            "weight": body.get("weight"),
+            "notes": body.get("notes", ""),
+            **({"recorded_at": body["recorded_at"]} if "recorded_at" in body else {}),
+        })
+        if not observations.is_valid():
+            return invalid_clinical_payload(observations)
+        vital_record = observations.save()
+        if task is not None and task.reviewed_at is None:
+            measurements = {
+                "bp": vital_record.blood_pressure, "pulse": vital_record.heart_rate,
+                "temp": vital_record.temperature, "spo2": vital_record.oxygen_saturation,
+                "respiratory_rate": vital_record.respiratory_rate,
+                "blood_glucose_mg_dl": vital_record.blood_glucose_mg_dl,
+            }
+            task.vitals = {
+                **(task.vitals or {}),
+                **{key: str(value) for key, value in measurements.items() if value not in (None, "")},
+            }
+            task.save(update_fields=["vitals", "updated_at"])
+        log_audit_event(
+            action=AuditLog.Action.CLINICAL_RECORD_CREATE,
+            actor=actor,
+            organization=appointment.organization,
+            target_model="PatientVitals",
+            target_id=str(vital_record.id),
+            request=request,
+            details={"patient_id": appointment.patient_id, "appointment_id": appointment.id},
+        )
+
+        notify(appointment.patient_id, "MEDICAL_RECORD_UPDATED", appointment.pk, f"vitals:{vital_record.pk}")
+    return Response(
+        {"message": "Vital signs recorded successfully.", "vitals": observations.data},
+        status=status.HTTP_201_CREATED,
+    )
+
+
+def vitals_response(patient_id, records):
+    data = PatientVitalsSerializer(records.order_by("-recorded_at"), many=True).data
+    return Response({"patient_id": patient_id, "count": len(data), "vitals": data})
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def superadmin_audit_logs(request):
+    """
+    Query system audit logs for administrative oversight and compliance tracking.
+    Accessible exclusively to verified Super Admins.
+    """
+    superadmin, error_response = require_platform(request, PlatformPermission.AUDIT)
+    if error_response:
+        return error_response
+
+    queryset = AuditLog.objects.all().select_related("actor", "organization").order_by("-created_at")
+
+    action_filter = request.query_params.get("action")
+    if action_filter:
+        queryset = queryset.filter(action=action_filter)
+
+    target_filter = request.query_params.get("target_model")
+    if target_filter:
+        queryset = queryset.filter(target_model=target_filter)
+
+    try:
+        limit = max(1, min(int(request.query_params.get("limit", 100)), 500))
+    except (ValueError, TypeError):
+        limit = 100
+
+    logs = queryset[:limit]
+    serializer = AuditLogSerializer(logs, many=True)
+    return Response({
+        "count": len(serializer.data),
+        "audit_logs": serializer.data,
+        "actions": [
+            {"value": value, "label": label}
+            for value, label in [*AuditLog.Action.choices, *ADMIN_AUDIT_ACTIONS.items()]
+        ],
+    }, status=status.HTTP_200_OK)
+
+
+# ==========================================
+# PHASE 4: PUBLIC HEALTHCARE ECOSYSTEM & STORIES
+# ==========================================
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def public_hospital_detail(request, organization_id):
+    """
+    Public profile of an approved hospital or clinic.
+    Exposes verified public info, departments, available doctors, and stories.
+    Never exposes internal administrative credentials or records.
+    """
+    organization = (
+        Organization.objects.filter(
+            id=organization_id,
+            verification_status=Organization.VerificationStatus.APPROVED,
+        )
+        .prefetch_related(
+            Prefetch("departments", queryset=Department.objects.filter(is_active=True), to_attr="public_departments"),
+            Prefetch(
+                "memberships",
+                queryset=OrganizationMembership.objects.filter(
+                    role=User.Role.DOCTOR, is_active=True, user__role=User.Role.DOCTOR,
+                    user__is_active=True, user__doctor_profile__is_verified=True,
+                ).select_related("user__doctor_profile"),
+                to_attr="public_doctor_memberships",
+            ),
+        )
+        .first()
+    )
+
+    if organization is None:
+        return Response(
+            {"error": "Approved healthcare organization not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = PublicOrganizationDetailSerializer(organization)
+    return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def public_doctor_detail(request, doctor_id):
+    """
+    Public profile of a verified doctor.
+    Exposes professional credentials, specialization, affiliated hospitals, and consultation fee.
+    """
+    doctor = (
+        DoctorProfile.objects.filter(
+            id=doctor_id,
+            is_verified=True,
+            user__role=User.Role.DOCTOR,
+            user__is_active=True,
+            user__organization_memberships__is_active=True,
+            user__organization_memberships__role=OrganizationMembership.MembershipRole.DOCTOR,
+            user__organization_memberships__organization__verification_status=Organization.VerificationStatus.APPROVED,
+        )
+        .select_related("user")
+        .prefetch_related(Prefetch(
+            "user__organization_memberships",
+            queryset=OrganizationMembership.objects.filter(
+                role=User.Role.DOCTOR, is_active=True,
+                organization__verification_status=Organization.VerificationStatus.APPROVED,
+            ).select_related("organization"),
+            to_attr="public_doctor_memberships",
+        ))
+        .first()
+    )
+
+    if doctor is None:
+        return Response(
+            {"error": "Verified doctor profile not found."},
+            status=status.HTTP_404_NOT_FOUND,
+        )
+
+    serializer = PublicDoctorDetailSerializer(doctor)
+    return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def public_healthcare_stories(request):
+    stories = visible_healthcare_stories(HealthcareStory.objects.select_related("organization"))
+    category = request.query_params.get("category", "").strip().upper()
+    if category:
+        stories = stories.filter(category=category)
+    organization_id = request.query_params.get("organization_id")
+    if organization_id:
+        context = ClinicalContextSerializer(data={"organization_id": organization_id})
+        if not context.is_valid():
+            return invalid_clinical_payload(context)
+        stories = stories.filter(organization_id=context.validated_data["organization_id"])
+    search = request.query_params.get("search", "").strip()
+    if search:
+        stories = stories.filter(Q(title__icontains=search) | Q(description__icontains=search))
+    result = PublicHealthcareStorySerializer(stories[:50], many=True).data
+    return Response({"count": len(result), "results": result})
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def public_healthcare_story_detail(request, story_id):
+    story = visible_healthcare_stories(
+        HealthcareStory.objects.select_related("organization")
+    ).filter(pk=story_id).first()
+    if story is None:
+        return Response({"error": "Published healthcare story not found."}, status=404)
+    return Response(PublicHealthcareStorySerializer(story).data)
+
+
+def story_audit(request, actor, story, action, **details):
+    log_audit_event(
+        action=action, actor=actor, organization=story.organization, target_model="HealthcareStory",
+        target_id=story.pk, request=request,
+        details={"category": story.category, "status": story.status, **details},
+    )
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def organization_stories(request, organization_id):
+    actor, membership, error = get_authenticated_organization_admin(request, organization_id)
+    if error is not None:
+        return error
+    if request.method == "GET":
+        stories = HealthcareStory.objects.filter(organization_id=organization_id).select_related("organization", "author")
+        result = HealthcareStorySerializer(stories, many=True).data
+        return Response({"count": len(result), "stories": result})
+
+    organization = Organization.objects.select_for_update().get(pk=membership.organization_id)
+    if organization.verification_status != Organization.VerificationStatus.APPROVED:
+        return Response({"error": "Only approved organizations may create stories."}, status=403)
+    payload = StoryWriteSerializer(data=request.data)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    data = payload.validated_data.copy()
+    if data.pop("expected_version", None) is not None:
+        return Response({"error": "Create a draft before passing an existing story version."}, status=400)
+    if data.pop("status", HealthcareStory.Status.DRAFT) != HealthcareStory.Status.DRAFT:
+        return Response({"error": "Save a draft before requesting review."}, status=400)
+    if data.get("category") == HealthcareStory.Category.PATIENT_SUCCESS_STORY and data.get("patient_consent_confirmed") is not True:
+        return Response({"error": "Explicit patient consent must be confirmed for patient success stories."}, status=400)
+    story = HealthcareStory.objects.create(organization=organization, author=actor, **data)
+    story_audit(request, actor, story, AuditLog.Action.STORY_EDIT)
+    return Response({"message": "Draft created.", "story": HealthcareStorySerializer(story).data}, status=201)
+
+
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def organization_story_detail(request, organization_id, story_id):
+    actor, membership, error = get_authenticated_organization_admin(request, organization_id)
+    if error is not None:
+        return error
+    stories = HealthcareStory.objects.filter(organization_id=organization_id)
+    if request.method != "GET":
+        organization = Organization.objects.select_for_update().get(pk=membership.organization_id)
+        if organization.verification_status != Organization.VerificationStatus.APPROVED:
+            return Response({"error": "Only approved organizations may manage stories."}, status=403)
+        stories = stories.select_for_update()
+    story = stories.filter(pk=story_id).first()
+    if story is None:
+        return Response({"error": "Story not found."}, status=404)
+    if request.method == "GET":
+        return Response(HealthcareStorySerializer(story).data)
+    if request.method == "DELETE":
+        expected = request.query_params.get("expected_version")
+        if expected:
+            version = StoryWriteSerializer(data={"expected_version": expected}, partial=True)
+            if not version.is_valid():
+                return invalid_clinical_payload(version)
+            if story.updated_at != version.validated_data["expected_version"]:
+                return Response({"error": "The story changed. Reload it before archiving."}, status=409)
+        if story.status != HealthcareStory.Status.ARCHIVED:
+            story.status = HealthcareStory.Status.ARCHIVED
+            story.is_active = False
+            story.save(update_fields=["status", "is_active", "updated_at"])
+            story_audit(request, actor, story, AuditLog.Action.STORY_TAKE_DOWN)
+        return Response({"message": "Story archived."})
+    if story.status == HealthcareStory.Status.ARCHIVED:
+        return Response({"error": "An archived story cannot be edited or resubmitted."}, status=409)
+
+    payload = StoryWriteSerializer(data=request.data, partial=True)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    fields = payload.validated_data.copy()
+    if story.updated_at != fields.pop("expected_version", story.updated_at):
+        return Response({"error": "The story changed. Reload it before making changes."}, status=409)
+    desired = fields.pop("status", None)
+    consent = fields.get("patient_consent_confirmed")
+    success_story = HealthcareStory.Category.PATIENT_SUCCESS_STORY
+    if story.category == success_story and consent is False:
+        story.patient_consent_confirmed = False
+        story.status = HealthcareStory.Status.ARCHIVED
+        story.is_active = False
+        story.save(update_fields=["patient_consent_confirmed", "status", "is_active", "updated_at"])
+        story_audit(request, actor, story, AuditLog.Action.STORY_CONSENT_WITHDRAW)
+        return Response({"message": "Consent withdrawn and story archived.", "story": HealthcareStorySerializer(story).data})
+
+    category = fields.get("category", story.category)
+    if category == success_story and (
+        (story.category != success_story and consent is not True)
+        or not fields.get("patient_consent_confirmed", story.patient_consent_confirmed)
+    ):
+        return Response({"error": "Explicit patient consent must be confirmed for patient success stories."}, status=400)
+
+    changed = any(getattr(story, field) != value for field, value in fields.items())
+    for field, value in fields.items():
+        setattr(story, field, value)
+    unreviewed_legacy = story.status == HealthcareStory.Status.PUBLISHED and story.moderated_by_id is None
+    if changed or desired == HealthcareStory.Status.DRAFT or (
+        unreviewed_legacy and desired == HealthcareStory.Status.PENDING_REVIEW
+    ):
+        story.status = HealthcareStory.Status.DRAFT
+        story.published_at = None
+        story.moderated_by = None
+        story.moderation_notes = ""
+
+    action = AuditLog.Action.STORY_EDIT
+    if desired == HealthcareStory.Status.PENDING_REVIEW:
+        if story.status not in (HealthcareStory.Status.DRAFT, HealthcareStory.Status.REJECTED):
+            return Response({"error": "Only a draft or rejected story can be submitted."}, status=409)
+        problem = publication_error(story)
+        if problem:
+            return Response({"error": problem}, status=400)
+        story.status = HealthcareStory.Status.PENDING_REVIEW
+        story.moderated_by = None
+        story.moderation_notes = ""
+        action = AuditLog.Action.STORY_SUBMIT
+    story.save()
+    story_audit(request, actor, story, action)
+    return Response({"message": "Story updated.", "story": HealthcareStorySerializer(story).data})
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def superadmin_stories(request):
+    _, error = require_platform(request, PlatformPermission.MODERATION)
+    if error is not None:
+        return error
+    stories = HealthcareStory.objects.select_related("organization", "author").order_by("-updated_at", "-id")
+    status_filter = request.query_params.get("status")
+    if status_filter:
+        stories = stories.filter(status=status_filter)
+    stories = admin_directory_search(stories, request, "title", "organization__name")
+    if request.query_params.get("summary") == "1":
+        summaries = stories.values("id", "title", "category", "status", "updated_at", "organization__name")
+        rows, page = admin_page(summaries, request)
+        for row in rows:
+            row["organization_name"] = row.pop("organization__name")
+        return Response({"count": len(rows), "stories": rows, **page})
+    result = HealthcareStorySerializer(stories[:100], many=True).data
+    return Response({"count": len(result), "stories": result})
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def superadmin_story_detail(request, story_id):
+    _, error = require_platform(request, PlatformPermission.MODERATION)
+    if error is not None:
+        return error
+    story = HealthcareStory.objects.select_related("organization", "author").filter(pk=story_id).first()
+    if story is None:
+        return Response({"error": "Story not found."}, status=404)
+    return Response({"story": HealthcareStorySerializer(story).data})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def superadmin_story_moderate(request, story_id):
+    actor, error = require_platform(request, PlatformPermission.MODERATION, lock=True)
+    if error is not None:
+        return error
+    payload = StoryModerationSerializer(data=request.data)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    data = payload.validated_data
+    if len(data["reason"]) > 2000:
+        return Response({"error": "Review reasons are limited to 2,000 characters."}, status=400)
+    organization_id = HealthcareStory.objects.filter(pk=story_id).values_list("organization_id", flat=True).first()
+    organization = Organization.objects.select_for_update().filter(pk=organization_id).first()
+    story = HealthcareStory.objects.select_for_update().filter(pk=story_id, organization=organization).first()
+    if story is None:
+        return Response({"error": "Story not found."}, status=404)
+    if story.updated_at != data["review_version"]:
+        return Response({"error": "The story changed. Reload it before moderating."}, status=409)
+
+    action = data["action"]
+    if action == "TAKE_DOWN":
+        if story.status != HealthcareStory.Status.PUBLISHED:
+            return Response({"error": "Only a published story can be taken down."}, status=409)
+        story.status = HealthcareStory.Status.ARCHIVED
+        story.is_active = False
+        event = AuditLog.Action.STORY_TAKE_DOWN
+    else:
+        if story.status != HealthcareStory.Status.PENDING_REVIEW or not story.is_active:
+            return Response({"error": "Only an active submitted story can be moderated."}, status=409)
+        event = AuditLog.Action.STORY_MODERATE
+        if action == "APPROVE":
+            problem = publication_error(story)
+            if problem:
+                return Response({"error": problem}, status=400)
+            story.status = HealthcareStory.Status.PUBLISHED
+            story.published_at = timezone.now()
+            event = AuditLog.Action.STORY_PUBLISH
+        else:
+            story.status = HealthcareStory.Status.REJECTED
+            story.published_at = None
+    story.moderated_by = actor
+    story.moderation_notes = data["reason"]
+    story.save()
+    story_audit(request, actor, story, event, moderation_action=action)
+    return Response({"message": "Moderation decision recorded.", "story": HealthcareStorySerializer(story).data})
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_health_vault_overview(request):
+    """
+    Overview of patient's Health Vault: stats, recent documents, active doctor access.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    docs = MedicalDocument.objects.filter(patient=patient, is_archived=False)
+    total_docs = docs.count()
+
+    categories_count = {}
+    for cat, label in MedicalDocument.Category.choices:
+        c = docs.filter(category=cat).count()
+        if c > 0:
+            categories_count[cat] = {"label": label, "count": c}
+
+    recent_docs = docs.order_by("-document_date", "-created_at")[:6]
+    doc_serializer = MedicalDocumentSerializer(recent_docs, many=True)
+
+    active_grants = active_vault_grants(
+        DoctorAccessPermission.objects.filter(patient=patient)
+    ).select_related("doctor__user", "organization")
+    grant_serializer = DoctorAccessPermissionSerializer(active_grants, many=True)
+
+    summary = get_patient_health_summary(patient)
+
+    log_audit_event(
+        action=AuditLog.Action.CLINICAL_RECORD_VIEW,
+        actor=patient,
+        target_model="HealthVault",
+        target_id=str(patient.id),
+        request=request,
+        details={"view": "health_vault_overview"},
+    )
+
+    return Response({
+        "patient_id": patient.id,
+        "total_documents": total_docs,
+        "categories_breakdown": categories_count,
+        "recent_documents": doc_serializer.data,
+        "active_doctor_grants": grant_serializer.data,
+        "health_summary": summary,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_documents(request):
+    """
+    List patient's medical documents with search and category filters.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    docs = MedicalDocument.objects.filter(patient=patient, is_archived=False).select_related(
+        "patient", "related_doctor__user", "related_organization",
+    )
+
+    category = request.query_params.get("category", "").strip().upper()
+    if category:
+        docs = docs.filter(category=category)
+
+    search = request.query_params.get("search", "").strip()
+    if search:
+        docs = docs.filter(
+            Q(title__icontains=search)
+            | Q(description__icontains=search)
+            | Q(file_name__icontains=search)
+        )
+
+    serializer = MedicalDocumentSerializer(docs, many=True)
+    return Response({
+        "count": len(serializer.data),
+        "documents": serializer.data,
+    }, status=status.HTTP_200_OK)
+
+
+def replay_document_upload(operation, patient):
+    if operation.completed_at is None:
+        note_upload_failure("replay", "pending")
+        return Response({
+            "error": "This upload is still being resolved.",
+            "upload_status": "pending",
+        }, status=409)
+    document = MedicalDocument.objects.filter(pk=operation.document_id, patient=patient, is_archived=False).first()
+    if document is not None:
+        note_upload_failure("replay", "replayed")
+        return Response({
+            "message": "Medical document uploaded to Health Vault.",
+            "document": MedicalDocumentSerializer(document).data,
+        }, status=200)
+    note_upload_failure("replay", "retry_allowed")
+    return Response({
+        "error": "There is no active document for this upload. You can submit the file again.",
+        "upload_status": "retry_allowed",
+    }, status=409)
+
+
+@transaction.non_atomic_requests
+@never_cache
+@trace_vault_upload
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def patient_document_upload(request):
+    trace_id = active_upload.get().request_id
+    audit_ref = {"request_id": trace_id}
+    with upload_stage("auth"):
+        patient, error = get_authenticated_patient(request)
+    if error is not None:
+        return error
+    with upload_stage("validation"):
+        if "storage_path" in request.data:
+            return Response({"error": "The server assigns the storage path."}, status=400)
+        uploaded_file = request.FILES.get("file")
+        valid, message, content_type, file_size = validate_medical_file(uploaded_file)
+        if not valid:
+            return Response({"error": message}, status=400)
+        metadata = DocumentWriteSerializer(data=request.data)
+        if not metadata.is_valid():
+            return invalid_clinical_payload(metadata)
+    data = metadata.validated_data
+    appointment = None
+    doctor_id = data.get("doctor_id")
+    organization_id = data.get("organization_id")
+    if "appointment_id" in data:
+        appointment = Appointment.objects.filter(pk=data["appointment_id"], patient=patient).first()
+        if appointment is None or (
+            doctor_id is not None and doctor_id != appointment.doctor_id
+        ) or (
+            organization_id is not None and organization_id != appointment.organization_id
+        ):
+            return Response({"error": "The document references an invalid appointment."}, status=400)
+        doctor_id, organization_id = appointment.doctor_id, appointment.organization_id
+    else:
+        if doctor_id is not None and not DoctorProfile.objects.filter(
+            pk=doctor_id, is_verified=True, user__is_active=True,
+        ).exists():
+            return Response({"error": "The selected doctor is unavailable."}, status=400)
+        if organization_id is not None and not Organization.objects.filter(
+            pk=organization_id, verification_status=Organization.VerificationStatus.APPROVED,
+        ).exists():
+            return Response({"error": "The selected organization is unavailable."}, status=400)
+
+    filename = safe_document_name(uploaded_file.name)
+    attempt_id = data.get("upload_attempt_id")
+    owner = str(patient.supabase_uid or patient.id)
+    storage_path = generate_vault_storage_path(
+        owner, os.path.splitext(filename)[1].lower(), attempt_id=attempt_id,
+    )
+    # The committed intent survives an interrupted upload or metadata transaction.
+    kind = VaultStorageOperation.Kind.UPLOAD_CLEANUP
+    ready_after = timezone.now() + RETRY_DELAY
+    try:
+        with upload_stage("journal"):
+            if attempt_id:
+                # The key extension describes the stored file. A replay shares the
+                # patient's original reservation even if its extension changes.
+                with transaction.atomic(durable=True):
+                    if lock_vault_patient(patient.pk) is None:
+                        return Response({"error": "Active patient account required."}, status=403)
+                    variants = [generate_vault_storage_path(owner, extension, attempt_id=attempt_id) for extension in FILE_TYPES]
+                    operation = VaultStorageOperation.objects.filter(kind=kind, storage_path__in=variants).order_by("pk").first()
+                    created = operation is None
+                    if created:
+                        operation = VaultStorageOperation.objects.create(kind=kind, storage_path=storage_path, ready_after=ready_after)
+                if not created:
+                    with upload_stage("replay"):
+                        return replay_document_upload(operation, patient)
+            else:
+                operation = VaultStorageOperation.objects.create(
+                    kind=kind, storage_path=storage_path, ready_after=ready_after,
+                )
+    except DatabaseError:
+        note_upload_failure("journal", "database_error")
+        log_audit_event(action=AuditLog.Action.DOCUMENT_UPLOAD_FAILED, actor=patient,
+                        target_model="MedicalDocument", request=request,
+                        details={**audit_ref, "outcome": "database_error", "phase": "journal"})
+        return Response({"error": "The upload service is temporarily unavailable.", "upload_status": "pending"}, status=503)
+
+    stored = False
+    phase = "journal"
+    try:
+        with upload_stage("transaction"), transaction.atomic(durable=True):
+            with upload_stage("journal_lock"):
+                operation = VaultStorageOperation.objects.select_for_update().get(pk=operation.pk)
+                if operation.completed_at is not None:
+                    # Cleanup finished before this request acquired the operation lock.
+                    return replay_document_upload(operation, patient)
+            phase = "file_read"
+            with upload_stage(phase):
+                contents = uploaded_file.read()
+            phase = "storage_write"
+            upload_vault_object(storage_path, contents, content_type)
+            stored = True
+            phase = "metadata"
+            with upload_stage(phase):
+                document = MedicalDocument.objects.create(
+                    patient=patient, uploaded_by=patient,
+                    title=data.get("title", filename), category=data.get("category", MedicalDocument.Category.OTHER),
+                    description=data.get("description", ""), document_date=data.get("document_date", timezone.localdate()),
+                    related_doctor_id=doctor_id, related_organization_id=organization_id, related_appointment=appointment,
+                    storage_path=storage_path, file_name=filename, file_type=content_type, file_size=file_size,
+                )
+                operation.document = document
+                operation.completed_at = timezone.now()
+                operation.save(update_fields=["document", "completed_at"])
+            phase = "metadata_commit"
+    except (DatabaseError, VaultStorageError, OSError) as error:
+        outcome = "file_io_error" if isinstance(error, OSError) else "database_error"
+        if isinstance(error, VaultStorageError):
+            outcome = error.code
+            phase = error.phase or phase
+        before_write = phase == "file_read" or (isinstance(error, VaultStorageError) and error.before_write)
+        upload_status = "pending"
+        try:
+            with upload_stage("cleanup"):
+                mark_storage_failure(operation.pk, outcome, before_write=before_write)
+                if before_write:
+                    upload_status = "retry_allowed"
+                if stored and not reconcile_storage_operation(operation.pk, immediate=True):
+                    log_audit_event(action=AuditLog.Action.DOCUMENT_STORAGE_FAILED, actor=patient,
+                                    target_model="VaultStorageOperation", target_id=operation.pk, request=request,
+                                    details={**audit_ref, "outcome": "pending"})
+        except DatabaseError:
+            logger.error("Vault upload cleanup remains pending. request_id=%s", trace_id)
+        note_upload_failure(phase, outcome)
+        with upload_stage("audit"):
+            log_audit_event(action=AuditLog.Action.DOCUMENT_UPLOAD_FAILED, actor=patient,
+                            target_model="VaultStorageOperation", target_id=operation.pk, request=request,
+                            details={**audit_ref, "outcome": outcome, "phase": phase})
+        return Response({
+            "error": (
+                "The upload stopped before the file reached Storage. Please try again in a moment."
+                if upload_status == "retry_allowed" else "The upload could not be confirmed."
+            ),
+            "upload_status": upload_status,
+        }, status=503)
+
+    with upload_stage("audit"):
+        log_audit_event(action=AuditLog.Action.DOCUMENT_UPLOAD, actor=patient, target_model="MedicalDocument",
+                        target_id=document.pk, request=request,
+                        details={**audit_ref, "category": document.category, "file_size": file_size, "file_type": content_type})
+    return Response({
+        "message": "Medical document uploaded to Health Vault.",
+        "document": MedicalDocumentSerializer(document).data,
+    }, status=201)
+
+
+@transaction.non_atomic_requests
+@api_view(["GET", "PATCH", "DELETE"])
+@permission_classes([AllowAny])
+def patient_document_detail(request, document_id):
+    """
+    GET: Retrieve document details.
+    PATCH: Edit document metadata (title, category, description, date).
+    DELETE: Soft-archive and remove from private storage.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    if request.method == "DELETE":
+        return archive_patient_document(request, patient, document_id)
+
+    doc = MedicalDocument.objects.filter(id=document_id, patient=patient, is_archived=False).first()
+    if doc is None:
+        return Response({"error": "Document not found or access denied."}, status=status.HTTP_404_NOT_FOUND)
+
+    if request.method == "GET":
+        log_audit_event(
+            action=AuditLog.Action.DOCUMENT_VIEW,
+            actor=patient,
+            target_model="MedicalDocument",
+            target_id=str(doc.id),
+            request=request,
+            details={"category": doc.category},
+        )
+        serializer = MedicalDocumentSerializer(doc)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    # PATCH
+    data = request.data
+    if "title" in data:
+        t = str(data["title"]).strip()
+        if t:
+            doc.title = t
+
+    if "category" in data:
+        c = str(data["category"]).strip().upper()
+        if c in MedicalDocument.Category.values:
+            doc.category = c
+
+    if "description" in data:
+        doc.description = str(data["description"]).strip()
+
+    if "document_date" in data:
+        try:
+            doc.document_date = datetime.strptime(str(data["document_date"]), "%Y-%m-%d").date()
+        except ValueError:
+            pass
+
+    doc.save()
+    log_audit_event(
+        action=AuditLog.Action.DOCUMENT_UPDATE,
+        actor=patient,
+        target_model="MedicalDocument",
+        target_id=str(doc.id),
+        request=request,
+        details={"category": doc.category},
+    )
+
+    serializer = MedicalDocumentSerializer(doc)
+    return Response({
+        "message": "Document metadata updated successfully.",
+        "document": serializer.data,
+    }, status=status.HTTP_200_OK)
+
+
+def archive_patient_document(request, patient, document_id):
+    try:
+        with transaction.atomic(durable=True):
+            if lock_vault_patient(patient.pk) is None:
+                return Response({"error": "Active patient account required."}, status=403)
+            document = MedicalDocument.objects.select_for_update().filter(pk=document_id, patient=patient).first()
+            if document is None:
+                return Response({"error": "Document not found or access denied."}, status=404)
+            if not document.is_archived:
+                document.is_archived = True
+                document.save(update_fields=["is_archived", "updated_at"])
+                log_audit_event(action=AuditLog.Action.DOCUMENT_ARCHIVE, actor=patient,
+                                target_model="MedicalDocument", target_id=document.pk, request=request)
+            operation, _ = VaultStorageOperation.objects.get_or_create(
+                storage_path=document.storage_path, kind=VaultStorageOperation.Kind.DOCUMENT_DELETE,
+                defaults={"document": document},
+            )
+    except DatabaseError:
+        return Response({"error": "The document could not be archived. Please retry."}, status=503)
+
+    if operation.completed_at is not None:
+        return Response({"message": "Document archived and file removed.", "deletion_status": "completed"})
+    try:
+        completed = reconcile_storage_operation(operation.pk)
+    except DatabaseError:
+        logger.error("Vault document deletion remains pending.", extra={"operation_id": operation.pk})
+        completed = False
+    log_audit_event(
+        action=AuditLog.Action.DOCUMENT_STORAGE_REMOVED if completed else AuditLog.Action.DOCUMENT_STORAGE_FAILED,
+        actor=patient, target_model="MedicalDocument", target_id=document.pk, request=request,
+        details={"outcome": "confirmed_absent" if completed else "pending"},
+    )
+    if completed:
+        return Response({"message": "Document archived and file removed.", "deletion_status": "completed"})
+    return Response({
+        "message": "Document archived. Physical file removal is pending.",
+        "deletion_status": "pending",
+    }, status=202)
+
+
+class AuditedVaultBody:
+    def __init__(self, stream, record):
+        self.stream = stream
+        self.record = record
+        self.iterator = self.transfer()
+
+    def __iter__(self):
+        return self.iterator
+
+    def transfer(self):
+        transferred = 0
+        outcome = "interrupted"
+        self.record(AuditLog.Action.DOCUMENT_TRANSFER_STARTED)
+        try:
+            for chunk in self.stream.chunks():
+                transferred += len(chunk)
+                yield chunk
+            outcome = None
+        except VaultStorageError as error:
+            outcome = error.code
+            raise
+        finally:
+            event = AuditLog.Action.DOCUMENT_TRANSFER_FAILED if outcome else AuditLog.Action.DOCUMENT_TRANSFER_COMPLETED
+            self.record(event, bytes_streamed=transferred, outcome=outcome)
+
+    def close(self):
+        try:
+            self.iterator.close()
+        finally:
+            self.stream.close()
+
+
+class VerifiedVaultBody:
+    """Replay a fully verified private object without exposing bytes before validation."""
+    def __init__(self, spool):
+        self.spool = spool
+
+    def chunks(self):
+        self.spool.seek(0)
+        while True:
+            chunk = self.spool.read(64 * 1024)
+            if not chunk:
+                break
+            yield chunk
+
+    def close(self):
+        self.spool.close()
+
+
+def authorized_vault_download(request, actor, document, organization=None):
+    def record(event, **details):
+        log_audit_event(action=event, actor=actor, organization=organization,
+                        target_model="MedicalDocument", target_id=document.pk, request=request,
+                        details={"patient_id": document.patient_id, **details})
+
+    if document.scan_status == MedicalDocument.ScanStatus.CLEAN and (
+        not re.fullmatch(r"[0-9a-f]{64}", document.scan_source_sha256 or "")
+        or document.scan_checked_at is None
+        or not isinstance(document.scan_chunk_digests, list)
+        or not document.scan_chunk_digests
+        or any(not re.fullmatch(r"[0-9a-f]{64}", digest or "") for digest in document.scan_chunk_digests)
+    ):
+        # Old rows with an unsubstantiated CLEAN flag are made pending and go
+        # through the same worker path as newly uploaded documents.
+        MedicalDocument.objects.filter(
+            pk=document.pk, scan_status=MedicalDocument.ScanStatus.CLEAN,
+            scan_source_sha256=document.scan_source_sha256,
+        ).update(
+            scan_status=MedicalDocument.ScanStatus.PENDING, scan_next_attempt_at=timezone.now(),
+            scan_claim=None, scan_checked_at=None, scan_error="legacy_rescan",
+            scan_source_sha256="", scan_chunk_digests=[],
+        )
+        document.refresh_from_db(fields=["scan_status"])
+    if document.scan_status != MedicalDocument.ScanStatus.CLEAN:
+        record(AuditLog.Action.DOCUMENT_ACCESS_DENIED, reason="security_scan_pending")
+        return Response({
+            "error": "This document is not available until its security scan completes.",
+            "scan_status": document.scan_status,
+            "retry_after_seconds": 60 if document.scan_status == MedicalDocument.ScanStatus.PENDING else None,
+        }, status=423)
+    try:
+        stream = open_vault_object(document)
+    except VaultStorageError as error:
+        record(AuditLog.Action.DOCUMENT_TRANSFER_FAILED, outcome=error.code)
+        return Response({"error": "This document is temporarily unavailable."}, status=503)
+
+    spool = SpooledTemporaryFile(max_size=512 * 1024, mode="w+b")
+    digest = sha256()
+    transferred = 0
+    try:
+        for chunk in stream.chunks():
+            transferred += len(chunk)
+            digest.update(chunk)
+            spool.write(chunk)
+        if transferred != document.file_size or digest.hexdigest() != document.scan_source_sha256:
+            raise VaultStorageError("integrity_mismatch")
+    except VaultStorageError as error:
+        spool.close()
+        stream.close()
+        if error.code in {"integrity_mismatch", "invalid_response"}:
+            MedicalDocument.objects.filter(
+                pk=document.pk, scan_status=MedicalDocument.ScanStatus.CLEAN,
+                scan_source_sha256=document.scan_source_sha256,
+            ).update(
+                scan_status=MedicalDocument.ScanStatus.QUARANTINED, scan_next_attempt_at=None,
+                scan_claim=None, scan_checked_at=timezone.now(), scan_error="integrity_mismatch",
+            )
+            record(AuditLog.Action.DOCUMENT_SCAN_QUARANTINE, reason="integrity_mismatch")
+            record(AuditLog.Action.DOCUMENT_ACCESS_DENIED, reason="security_scan_quarantine")
+            return Response({
+                "error": "This document failed its integrity check and has been quarantined.",
+                "scan_status": MedicalDocument.ScanStatus.QUARANTINED,
+                "retry_after_seconds": None,
+            }, status=423)
+        record(AuditLog.Action.DOCUMENT_TRANSFER_FAILED, outcome=error.code)
+        return Response({"error": "This document is temporarily unavailable."}, status=503)
+    spool.seek(0)
+    stream.close()
+    record(AuditLog.Action.DOCUMENT_ACCESS_AUTHORIZED)
+
+    filename = safe_document_name(document.file_name) or f"medical-document-{document.pk}.{document.storage_path.rpartition('.')[2]}"
+    response = StreamingHttpResponse(AuditedVaultBody(VerifiedVaultBody(spool), record), content_type=document.file_type)
+    response["Content-Disposition"] = content_disposition_header(True, filename)
+    response["Content-Length"] = str(document.file_size)
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def patient_document_download(request, document_id):
+    patient, error = get_authenticated_patient(request)
+    log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_REQUESTED, actor=patient,
+                    target_model="MedicalDocument", target_id=document_id, request=request)
+    document = None
+    if error is None and lock_vault_patient(patient.pk) is not None:
+        document = MedicalDocument.objects.filter(pk=document_id, patient=patient, is_archived=False).first()
+    if document is None:
+        log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_DENIED, actor=patient,
+                        target_model="MedicalDocument", target_id=document_id, request=request)
+        return error if error is not None else Response({"error": "Document not found or access denied."}, status=404)
+    return authorized_vault_download(request, patient, document)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_health_timeline_view(request):
+    """
+    Complete chronological timeline of patient health events.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    timeline = get_patient_timeline(patient)
+    return Response({
+        "patient_id": patient.id,
+        "count": len(timeline),
+        "timeline": timeline,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_health_summary_view(request):
+    """
+    Authorized high-level patient health summary.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    summary = get_patient_health_summary(patient)
+    return Response(summary, status=status.HTTP_200_OK)
+
+
+@api_view(["GET", "POST"])
+@permission_classes([AllowAny])
+def patient_doctor_access(request):
+    """List grants or atomically replace the patient's grant for one eligible doctor."""
+    patient, error = get_authenticated_patient(request)
+    if error is not None:
+        return error
+
+    grants = DoctorAccessPermission.objects.filter(patient=patient)
+    if request.method == "GET":
+        data = DoctorAccessPermissionSerializer(
+            grants.select_related("doctor__user", "organization").order_by("-granted_at"), many=True
+        ).data
+        return Response({"count": len(data), "doctor_access_grants": data})
+
+    payload = DoctorAccessGrantWriteSerializer(data=request.data)
+    if not payload.is_valid():
+        return invalid_clinical_payload(payload)
+    data = payload.validated_data
+
+    with transaction.atomic():
+        if lock_vault_patient(patient.id) is None:
+            return Response({"error": "Active patient account required."}, status=status.HTTP_403_FORBIDDEN)
+        doctor = DoctorProfile.objects.filter(
+            pk=data["doctor_id"], is_verified=True, user__is_active=True, user__role=User.Role.DOCTOR,
+        ).select_related("user").first()
+        if doctor is None:
+            return Response({"error": "Active verified doctor not found."}, status=status.HTTP_404_NOT_FOUND)
+        organization_id, error = vault_care_organization(doctor, patient, data.get("organization_id"))
+        if error is not None:
+            return error
+
+        now = timezone.now()
+        expires_at = data.get("expires_at")
+        if expires_at is not None and expires_at <= now:
+            return Response({"error": "Expiry must be in the future."}, status=status.HTTP_400_BAD_REQUEST)
+        previous = grants.filter(doctor=doctor, status=DoctorAccessPermission.Status.ACTIVE)
+        previous.filter(expires_at__lte=now).update(status=DoctorAccessPermission.Status.EXPIRED)
+        previous.update(status=DoctorAccessPermission.Status.REVOKED, revoked_at=now, revoked_by=patient)
+        grant = DoctorAccessPermission.objects.create(
+            patient=patient,
+            doctor=doctor,
+            organization_id=organization_id,
+            scope=data["scope"],
+            expires_at=expires_at,
+            notes=data["notes"],
+        )
+        log_audit_event(
+            action=AuditLog.Action.DOCTOR_ACCESS_GRANT,
+            actor=patient,
+            organization=grant.organization,
+            target_model="DoctorAccessPermission",
+            target_id=str(grant.id),
+            request=request,
+            details={"doctor_id": doctor.id, "scope": grant.scope, "expires_at": str(grant.expires_at)},
+        )
+        notify(patient.pk, "VAULT_PERMISSION_CHANGED", grant.pk, "granted")
+    return Response({
+        "message": f"Health Vault access granted to Dr. {doctor.user.get_full_name()}.",
+        "grant": DoctorAccessPermissionSerializer(grant).data,
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(["DELETE"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def patient_doctor_access_revoke(request, permission_id):
+    """Revoke future Mediqo authorization for this grant."""
+    patient, error = get_authenticated_patient(request)
+    if error is not None:
+        return error
+    if lock_vault_patient(patient.id) is None:
+        return Response({"error": "Active patient account required."}, status=status.HTTP_403_FORBIDDEN)
+
+    grant = active_vault_grants(
+        DoctorAccessPermission.objects.select_for_update().filter(pk=permission_id, patient=patient)
+    ).first()
+    if grant is None:
+        return Response({"error": "Active access grant not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    grant.status = DoctorAccessPermission.Status.REVOKED
+    grant.revoked_at = timezone.now()
+    grant.revoked_by = patient
+    grant.save(update_fields=["status", "revoked_at", "revoked_by"])
+    log_audit_event(
+        action=AuditLog.Action.DOCTOR_ACCESS_REVOKE,
+        actor=patient,
+        organization=grant.organization,
+        target_model="DoctorAccessPermission",
+        target_id=str(grant.id),
+        request=request,
+        details={"doctor_id": grant.doctor_id, "scope": grant.scope},
+    )
+    notify(patient.pk, "VAULT_PERMISSION_CHANGED", grant.pk, "revoked")
+    return Response({
+        "message": "Health Vault access revoked for future requests. Previously issued links may remain valid until expiry.",
+        "permission_id": grant.id,
+        "status": grant.status,
+    })
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def patient_access_history(request):
+    """
+    Transparent access history for the authenticated patient, showing when
+    doctors or staff viewed or downloaded their clinical records.
+    """
+    patient, error_response = get_authenticated_patient(request)
+    if error_response:
+        return error_response
+
+    # Query audit logs relating to this patient
+    logs = (
+        AuditLog.objects.filter(
+            Q(details__patient_id=patient.id)
+            | Q(target_model="Patient", target_id=str(patient.id))
+            | Q(target_model="HealthVault", target_id=str(patient.id))
+            | Q(target_model="MedicalDocument", actor=patient)
+            | Q(target_model="DoctorAccessPermission", actor=patient)
+        )
+        .select_related("actor")
+        .order_by("-created_at")[:50]
+    )
+
+    results = []
+    for log in logs:
+        results.append({
+            "id": log.id,
+            "action": log.get_action_display() if hasattr(log, "get_action_display") else log.action,
+            "actor_name": log.actor.get_full_name() or log.actor.username if log.actor else "System",
+            "actor_role": log.actor_role,
+            "timestamp": log.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "target": log.target_model,
+        })
+
+    return Response({
+        "patient_id": patient.id,
+        "count": len(results),
+        "access_logs": results,
+    }, status=status.HTTP_200_OK)
+
+
+# -------------------------------------------------------------
+# DOCTOR PATIENT VAULT ENDPOINTS
+# -------------------------------------------------------------
+
+def lock_vault_patient(patient_id):
+    """Serialize doctor Vault decisions with grant replacement and revocation."""
+    return User.objects.select_for_update().filter(
+        pk=patient_id, role=User.Role.PATIENT, is_active=True
+    ).first()
+
+
+def vault_care_organization(doctor, patient, organization_id, *, legacy_granted_at=None):
+    if organization_id is None and legacy_granted_at is not None:
+        # A legacy grant must not move to an unrelated facility after offboarding.
+        original_contexts = list(
+            Appointment.objects.filter(
+                doctor=doctor, patient=patient, status__in=CARE_APPOINTMENT_STATUSES, home_care_managed=False,
+                created_at__lte=legacy_granted_at,
+            ).order_by("organization_id").values_list("organization_id", flat=True).distinct()[:2]
+        )
+        if len(original_contexts) != 1:
+            return None, Response(
+                {"error": "Access denied: this legacy grant has no single original care organization."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        organization_id = original_contexts[0]
+
+    appointments = doctor_care_appointments(doctor).filter(patient=patient)
+    if organization_id is not None:
+        appointments = appointments.filter(organization_id=organization_id)
+    organizations = list(
+        appointments.order_by("organization_id").values_list("organization_id", flat=True).distinct()[:2]
+    )
+    if not organizations:
+        return None, Response(
+            {"error": "Access denied: no authorized care relationship in the organization."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    if len(organizations) > 1:
+        return None, Response(
+            {"error": "Select the organization for this access grant."}, status=status.HTTP_400_BAD_REQUEST
+        )
+    return organizations[0], None
+
+
+def doctor_vault_context(request, patient_id, *, download_document_id=None):
+    """Resolve exactly one current, tenant-backed grant while holding the patient lock."""
+    doctor, error = get_authenticated_doctor(request)
+    actor = doctor.user if doctor is not None else None
+    if download_document_id is not None:
+        log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_REQUESTED, actor=actor,
+                        target_model="MedicalDocument", target_id=download_document_id, request=request)
+    if error is not None:
+        if download_document_id is not None:
+            log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_DENIED,
+                            target_model="MedicalDocument", target_id=download_document_id, request=request)
+        return None, None, error
+    organization_id, organization_error = clinician_organization(request)
+    if organization_error is not None:
+        return None, None, organization_error
+    patient = lock_vault_patient(patient_id)
+    if patient is None:
+        if download_document_id is not None:
+            log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_DENIED, actor=actor,
+                            target_model="MedicalDocument", target_id=download_document_id, request=request)
+        return None, None, Response({"error": "Patient not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    grant = active_vault_grants(
+        DoctorAccessPermission.objects.select_for_update().filter(doctor=doctor, patient=patient)
+    ).first()
+    if grant is not None:
+        care_organization_id, care_error = vault_care_organization(
+            doctor, patient, grant.organization_id, legacy_granted_at=grant.granted_at
+        )
+        if care_error is None and (organization_id is None or organization_id == care_organization_id):
+            return patient, grant, None
+
+    log_audit_event(
+        action=AuditLog.Action.UNAUTHORIZED_ACCESS_ATTEMPT,
+        actor=doctor.user,
+        target_model="HealthVault",
+        target_id=str(patient_id),
+        request=request,
+        details={"patient_id": patient_id, "reason": "No valid grant backed by an authorized encounter"},
+    )
+    if download_document_id is not None:
+        log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_DENIED, actor=actor,
+                        target_model="MedicalDocument", target_id=download_document_id, request=request)
+    return None, None, Response({
+        "error": "Access denied: an active Vault grant and authorized care relationship are required.",
+        "access_required": True,
+    }, status=status.HTTP_403_FORBIDDEN)
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def doctor_patient_vault_overview(request, patient_id):
+    patient, grant, error = doctor_vault_context(request, patient_id)
+    if error is not None:
+        return error
+
+    full_vault = grant.scope == DoctorAccessPermission.Scope.FULL_VAULT
+    permitted_documents = documents_for_grant(grant).select_related("patient", "related_doctor__user", "related_organization")
+    documents = MedicalDocumentSerializer(
+        permitted_documents, many=True, context={"restricted_vault": not full_vault}
+    ).data
+    summary = get_patient_health_summary(patient, documents=permitted_documents) if (
+        full_vault and request.query_params.get("include") != "documents"
+    ) else None
+    log_audit_event(
+        action=AuditLog.Action.DOCUMENT_VIEW,
+        actor=grant.doctor.user,
+        organization=grant.organization,
+        target_model="HealthVault",
+        target_id=str(patient_id),
+        request=request,
+        details={"patient_id": patient_id, "scope": grant.scope},
+    )
+    return Response({
+        "patient": {"id": patient.id, "name": patient.get_full_name() or patient.username},
+        "granted_scope": grant.scope,
+        "organization_id": grant.organization_id,
+        "permission_expires_at": grant.expires_at,
+        "total_accessible_documents": len(documents),
+        "documents": documents,
+        "health_summary": summary,
+    })
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def doctor_patient_documents(request, patient_id):
+    _, grant, error = doctor_vault_context(request, patient_id)
+    if error is not None:
+        return error
+
+    documents = MedicalDocumentSerializer(
+        documents_for_grant(grant), many=True,
+        context={"restricted_vault": grant.scope != DoctorAccessPermission.Scope.FULL_VAULT},
+    ).data
+    return Response({
+        "patient_id": patient_id,
+        "scope": grant.scope,
+        "count": len(documents),
+        "documents": documents,
+    })
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def doctor_patient_document_download(request, patient_id, document_id):
+    _, grant, error = doctor_vault_context(request, patient_id, download_document_id=document_id)
+    if error is not None:
+        return error
+
+    document = documents_for_grant(grant).filter(pk=document_id).first()
+    if document is None or (grant.expires_at is not None and grant.expires_at <= timezone.now()):
+        log_audit_event(action=AuditLog.Action.DOCUMENT_ACCESS_DENIED, actor=grant.doctor.user,
+                        target_model="MedicalDocument", target_id=document_id, request=request,
+                        details={"patient_id": patient_id})
+        return Response({"error": "Document not found or outside the granted scope."}, status=404)
+    return authorized_vault_download(request, grant.doctor.user, document, grant.organization)
+
+
+@never_cache
+@api_view(["GET"])
+@permission_classes([AllowAny])
+@transaction.atomic
+def doctor_patient_timeline(request, patient_id):
+    patient, grant, error = doctor_vault_context(request, patient_id)
+    if error is not None:
+        return error
+
+    documents = documents_for_grant(grant)
+    if grant.scope == DoctorAccessPermission.Scope.FULL_VAULT:
+        timeline = get_patient_timeline(patient, documents=documents)
+    else:
+        timeline = get_document_timeline(documents)
+    log_audit_event(
+        action=AuditLog.Action.CLINICAL_RECORD_VIEW,
+        actor=grant.doctor.user,
+        organization=grant.organization,
+        target_model="HealthTimeline",
+        target_id=str(patient_id),
+        request=request,
+        details={"patient_id": patient_id, "scope": grant.scope},
+    )
+    return Response({"patient_id": patient_id, "count": len(timeline), "timeline": timeline})

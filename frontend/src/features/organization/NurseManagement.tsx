@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { supabase } from "../../lib/supabase";
-
-const API_URL = "http://127.0.0.1:8000/api";
+import { API_URL } from "../../lib/api";
 
 interface Nurse {
   id: number;

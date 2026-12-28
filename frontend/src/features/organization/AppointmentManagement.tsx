@@ -1,253 +1,85 @@
-import { useCallback, useEffect, useState } from "react";
-import { supabase } from "../../lib/supabase";
+import { useState, type FormEvent } from "react";
+import { CalendarDays, Search } from "lucide-react";
+import { Button } from "../../components/ui";
+import { useProtectedResource } from "../../lib/protectedResource";
+import { displayDate, displayTime } from "../patient/patientData";
+import { ClinicalEmpty, ClinicalHeader, ClinicalResult, Panel } from "../clinical/ClinicalUI";
+import { labelStatus } from "../clinical/clinicalData";
+import { AdminStatus } from "./OrganizationUI";
+import { organizationEndpoint } from "./organizationData";
 
-const API_URL = "http://127.0.0.1:8000/api";
+type Appointment = {
+  id: number; patient: { name: string }; doctor: { id: number; name: string; specialization: string };
+  appointment_date: string; start_time: string; end_time: string; visit_type: string; status: string;
+};
 
-interface Appointment {
-  id: number;
-  patient_name: string;
-  patient_phone: string;
-  patient_age: number;
-  patient_gender: string;
-  doctor_name: string;
-  doctor_specialization: string;
-  appointment_date: string;
-  start_time: string;
-  end_time: string;
-  visit_type: string;
-  reason_for_visit: string;
-  status: string;
-}
+const statuses = ["PENDING", "CONFIRMED", "COMPLETED", "CANCELLED", "REJECTED"];
+const emptyFilters = { search: "", status: "", date: "" };
 
-interface Props {
-  organizationId: number;
-  colors: {
-    card: string;
-    border: string;
-    text: string;
-    muted: string;
-    primary: string;
-    sidebar: string;
-    active: string;
-  };
-}
-
-export default function AppointmentManagement({ organizationId, colors }: Props) {
-  const [appointments, setAppointments] = useState<Appointment[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [statusFilter, setStatusFilter] = useState("ALL");
-  const [search, setSearch] = useState("");
-
-  const getSessionToken = useCallback(async () => {
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    return session?.access_token || "";
-  }, []);
-
-  const loadAppointments = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const token = await getSessionToken();
-      const res = await fetch(
-        `${API_URL}/organization/${organizationId}/appointments/`,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to load appointments.");
-      setAppointments(data.appointments || []);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Error loading appointments.");
-    } finally {
-      setLoading(false);
-    }
-  }, [organizationId, getSessionToken]);
-
-  useEffect(() => {
-    void loadAppointments();
-  }, [loadAppointments]);
-
-  const filteredAppointments = appointments.filter((app) => {
-    const matchesStatus = statusFilter === "ALL" || app.status === statusFilter;
-    const matchesSearch =
-      search.trim() === "" ||
-      app.patient_name.toLowerCase().includes(search.toLowerCase()) ||
-      app.doctor_name.toLowerCase().includes(search.toLowerCase()) ||
-      app.appointment_date.includes(search.trim());
-    return matchesStatus && matchesSearch;
-  });
-
-  return (
-    <div>
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          marginBottom: 20,
-        }}
-      >
-        <div>
-          <h2 style={{ fontSize: 20, fontWeight: 800, margin: 0 }}>
-            Facility Appointments ({appointments.length})
-          </h2>
-          <p style={{ fontSize: 13, color: colors.muted, margin: "4px 0 0" }}>
-            Monitor and coordinate scheduled patient consultations and visits across departments.
-          </p>
-        </div>
-      </div>
-
-      {/* Filter and Search Bar */}
-      <div
-        style={{
-          display: "flex",
-          gap: 12,
-          flexWrap: "wrap",
-          alignItems: "center",
-          marginBottom: 20,
-        }}
-      >
-        <div style={{ display: "flex", gap: 8 }}>
-          {["ALL", "PENDING", "CONFIRMED", "COMPLETED", "CANCELLED"].map((st) => (
-            <button
-              key={st}
-              onClick={() => setStatusFilter(st)}
-              style={{
-                padding: "8px 14px",
-                borderRadius: 20,
-                border: `1px solid ${statusFilter === st ? colors.primary : colors.border}`,
-                backgroundColor: statusFilter === st ? colors.active : colors.card,
-                color: statusFilter === st ? colors.primary : colors.text,
-                fontWeight: 700,
-                fontSize: 12,
-                cursor: "pointer",
-              }}
-            >
-              {st}
-            </button>
-          ))}
-        </div>
-
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search by patient, doctor, date..."
-          style={{
-            marginLeft: "auto",
-            padding: "9px 14px",
-            borderRadius: 8,
-            border: `1px solid ${colors.border}`,
-            backgroundColor: colors.card,
-            color: colors.text,
-            fontSize: 13,
-            minWidth: 240,
-          }}
-        />
-      </div>
-
-      {error && (
-        <div style={{ padding: 14, backgroundColor: "#fee2e2", color: "#991b1b", borderRadius: 8, marginBottom: 16 }}>
-          {error}
-        </div>
-      )}
-
-      {loading ? (
-        <div style={{ padding: 30, textAlign: "center", color: colors.muted }}>
-          Loading facility appointments...
-        </div>
-      ) : filteredAppointments.length === 0 ? (
-        <div
-          style={{
-            padding: 40,
-            textAlign: "center",
-            backgroundColor: colors.card,
-            border: `1px solid ${colors.border}`,
-            borderRadius: 14,
-            color: colors.muted,
-          }}
-        >
-          No appointments found matching your filters.
-        </div>
-      ) : (
-        <div style={{ display: "grid", gap: 14 }}>
-          {filteredAppointments.map((app) => (
-            <div
-              key={app.id}
-              style={{
-                padding: 20,
-                borderRadius: 12,
-                backgroundColor: colors.card,
-                border: `1px solid ${colors.border}`,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
-            >
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-                  <span style={{ fontWeight: 800, fontSize: 16 }}>{app.patient_name}</span>
-                  <span style={{ fontSize: 13, color: colors.muted }}>
-                    ({app.patient_age} yrs, {app.patient_gender})
-                  </span>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 700,
-                      padding: "2px 8px",
-                      borderRadius: 6,
-                      backgroundColor:
-                        app.status === "CONFIRMED"
-                          ? "#dcfce7"
-                          : app.status === "PENDING"
-                          ? "#fef3c7"
-                          : "#f3f4f6",
-                      color:
-                        app.status === "CONFIRMED"
-                          ? "#15803d"
-                          : app.status === "PENDING"
-                          ? "#b45309"
-                          : colors.muted,
-                    }}
-                  >
-                    {app.status}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 700,
-                      padding: "2px 8px",
-                      borderRadius: 6,
-                      backgroundColor: colors.active,
-                      color: colors.primary,
-                    }}
-                  >
-                    {app.visit_type === "HOME" ? "🏠 Home Visit" : "🏥 Hospital Visit"}
-                  </span>
-                </div>
-
-                <div style={{ fontSize: 13, color: colors.text, marginBottom: 4 }}>
-                  Consulting: <strong>Dr. {app.doctor_name}</strong> ({app.doctor_specialization})
-                </div>
-
-                <div style={{ fontSize: 12, color: colors.muted }}>
-                  Date: <strong>{app.appointment_date}</strong> at <strong>{app.start_time} - {app.end_time}</strong> • Phone: {app.patient_phone}
-                </div>
-
-                {app.reason_for_visit && (
-                  <div style={{ fontSize: 12, color: colors.muted, marginTop: 4 }}>
-                    Reason: <em>{app.reason_for_visit}</em>
-                  </div>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
+export default function AppointmentManagement({ organizationId }: { organizationId: number }) {
+  const [draft, setDraft] = useState(emptyFilters);
+  const [filters, setFilters] = useState(emptyFilters);
+  const [page, setPage] = useState(1);
+  const query = new URLSearchParams({ view: "operations" });
+  for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+  if (page > 1) query.set("page", String(page));
+  const resource = useProtectedResource<{ appointments: Appointment[]; total: number; page: number; has_next: boolean }>(
+    organizationEndpoint(organizationId, "appointments/?" + query),
   );
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setPage(1);
+    setFilters({ ...draft, search: draft.search.trim() });
+  }
+
+  function reset() {
+    setDraft(emptyFilters);
+    setFilters(emptyFilters);
+    setPage(1);
+  }
+
+  return <>
+    <ClinicalHeader title="Appointments" description="Review visits scheduled with doctors at this organization."
+      actions={<Button variant="outline" busy={resource.loading} onClick={resource.reload}>Refresh</Button>} />
+    <form className="ds-card clinical-filter" aria-label="Filter appointments" onSubmit={submit}>
+      <label>Search by doctor or patient<input value={draft.search} onChange={event => setDraft({ ...draft, search: event.target.value })}
+        className="ds-control" type="search" maxLength={120} /></label>
+      <label>Status<select value={draft.status} onChange={event => setDraft({ ...draft, status: event.target.value })} className="ds-control">
+        <option value="">All statuses</option>{statuses.map(status => <option value={status} key={status}>{labelStatus(status)}</option>)}
+      </select></label>
+      <label>Appointment date<input value={draft.date} onChange={event => setDraft({ ...draft, date: event.target.value })}
+        className="ds-control" type="date" /></label>
+      <Button type="submit"><Search size={16} aria-hidden />Apply filters</Button>
+      {Object.values(draft).some(Boolean) && <Button variant="ghost" onClick={reset}>Clear filters</Button>}
+    </form>
+    <ClinicalResult {...resource} label="Loading appointments…">
+      {resource.data && <Panel title="Scheduled visits" icon={CalendarDays}>
+        {resource.data.appointments.length > 0 ? <div className="organization-table-container">
+          <table className="organization-table" aria-label="Scheduled visits" role="table">
+            <thead role="rowgroup"><tr role="row">
+              {["Patient", "Doctor", "Date and time", "Visit type", "Status"].map(label => <th role="columnheader" scope="col" key={label}>{label}</th>)}
+            </tr></thead>
+            <tbody role="rowgroup">{resource.data.appointments.map(item => <tr key={item.id} role="row">
+              <th scope="row" role="rowheader">{item.patient.name}</th>
+              <td role="cell"><span className="organization-cell-label" aria-hidden>Doctor</span>{item.doctor.name}
+                {item.doctor.specialization && <small>{item.doctor.specialization}</small>}</td>
+              <td role="cell"><span className="organization-cell-label" aria-hidden>Date</span>{displayDate(item.appointment_date)}
+                <small>{displayTime(item.start_time)}–{displayTime(item.end_time)}</small></td>
+              <td role="cell"><span className="organization-cell-label" aria-hidden>Visit type</span>{item.visit_type === "HOME" ? "Home visit" : "Facility visit"}</td>
+              <td role="cell"><span className="organization-cell-label" aria-hidden>Status</span><AdminStatus status={item.status} /></td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <ClinicalEmpty title="No matching appointments">Try clearing the filters or selecting another date.</ClinicalEmpty>}
+        <div className="organization-pager">
+          <p aria-live="polite">{resource.data.total} matching {resource.data.total === 1 ? "visit" : "visits"}</p>
+          {(page > 1 || resource.data.has_next) && <div className="clinical-actions">
+            <Button variant="outline" disabled={page <= 1} onClick={() => setPage(current => current - 1)}>Previous</Button>
+            <span>Page {page}</span>
+            <Button variant="outline" disabled={!resource.data.has_next} onClick={() => setPage(current => current + 1)}>Next</Button>
+          </div>}
+        </div>
+      </Panel>}
+    </ClinicalResult>
+  </>;
 }

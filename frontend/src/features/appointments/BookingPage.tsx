@@ -1,452 +1,145 @@
-import { useEffect, useMemo, useState } from "react";
-import { supabase } from "../../lib/supabase";
+import { useRef, useState, type FormEvent } from "react";
+import { ArrowLeft, Building2, CalendarDays, CheckCircle2, Clock3, Stethoscope, UserRound } from "lucide-react";
+import { followLink, useLocation } from "../../app/navigation";
+import { ProtectedRequestError } from "../../lib/protectedResource";
+import { Button } from "../../components/ui";
 import type { Doctor } from "../../LandingPage";
+import { Feedback, PatientHeader, PatientPanel } from "../patient/PatientUI";
+import { displayDate, displayTime } from "../patient/patientData";
+import { patientRequest, useActionSignal } from "../patient/patientRequest";
+import AppointmentSlots from "./AppointmentSlots";
+import { scheduleClock, scheduleZoneLabel, validScheduleDate, type AppointmentSlot } from "./scheduleData";
+import "../patient/patient.css";
 import "./BookingPage.css";
 
-type Theme = "light" | "dark";
-type VisitType = "HOSPITAL" | "HOME";
-
-type AvailableSlot = {
-  start_time: string;
-  end_time: string;
-  status: "AVAILABLE" | "BOOKED" | "PAST";
-  is_available: boolean;
-};
-type BookingPageProps = {
-  doctor: Doctor;
-  theme: Theme;
-  onToggleTheme: () => void;
-  onBack: () => void;
-  onBookingSuccess: () => void;
-};
-
-const API_URL = "http://127.0.0.1:8000/api";
-
-function getTodayLocalDate() {
-  const today = new Date();
-  const year = today.getFullYear();
-  const month = String(today.getMonth() + 1).padStart(2, "0");
-  const day = String(today.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function formatTime(value: string) {
-  const [hourText, minute] = value.split(":");
-  const hour = Number(hourText);
-  const suffix = hour >= 12 ? "PM" : "AM";
-  const displayHour = hour % 12 || 12;
-  return `${displayHour}:${minute} ${suffix}`;
-}
-
-export default function BookingPage({
-  doctor,
-  theme,
-  onToggleTheme,
-  onBack,
-  onBookingSuccess,
-}: BookingPageProps) {
-  const organizations = doctor.organizations || [];
-
-  const [organizationId, setOrganizationId] = useState(
-    organizations.length === 1 ? String(organizations[0].id) : ""
-  );
-  const [appointmentDate, setAppointmentDate] = useState("");
-  const [slots, setSlots] = useState<AvailableSlot[]>([]);
-  const [selectedSlot, setSelectedSlot] = useState("");
-  const [visitType, setVisitType] = useState<VisitType>("HOSPITAL");
-
-  const [patientName, setPatientName] = useState("");
-  const [patientAge, setPatientAge] = useState("");
-  const [patientGender, setPatientGender] = useState("");
-  const [patientPhone, setPatientPhone] = useState("");
-  const [reason, setReason] = useState("");
-  const [existingConditions, setExistingConditions] = useState("");
-  const [homeAddress, setHomeAddress] = useState("");
-
-  const [loadingSlots, setLoadingSlots] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+export default function BookingPage({ doctor, onBack, onBookingSuccess }: {
+  doctor: Doctor; onBack: () => void; onBookingSuccess: () => void;
+}) {
+  const organizations = doctor.organizations ?? [];
+  const location = useLocation();
+  const query = new URL(location, "https://mediqo.invalid").searchParams;
+  const preferred = organizations.find(org => String(org.id) === query.get("organization")) ??
+    (organizations.length === 1 ? organizations[0] : undefined);
+  const [organizationId, setOrganizationId] = useState(preferred ? String(preferred.id) : "");
+  const [date, setDate] = useState(() => {
+    const proposed = query.get("date") ?? "";
+    return validScheduleDate(proposed) && proposed >= scheduleClock(preferred?.timezone).date ? proposed : "";
+  });
+  const [choice, setChoice] = useState<{ slot: AppointmentSlot; timezone?: string }>();
+  const [availabilityVersion, setAvailabilityVersion] = useState(0);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
+  const [success, setSuccess] = useState(false);
+  const actionSignal = useActionSignal();
+  const inFlight = useRef(false);
+  const organization = organizations.find(org => String(org.id) === organizationId);
+  const slot = choice?.slot;
+  const today = scheduleClock(organization?.timezone).date;
+  const dateValid = validScheduleDate(date) && date >= today;
 
-  const selectedOrganization = useMemo(
-    () => organizations.find((org) => String(org.id) === organizationId),
-    [organizations, organizationId]
-  );
-
-  useEffect(() => {
-    setSlots([]);
-    setSelectedSlot("");
-    setError("");
-    setSuccess("");
-
-    if (!organizationId || !appointmentDate) return;
-
-    let active = true;
-
-    async function loadSlots() {
-      setLoadingSlots(true);
-      try {
-        const params = new URLSearchParams({
-          doctor_id: String(doctor.id),
-          organization_id: organizationId,
-          date: appointmentDate,
-        });
-
-        const response = await fetch(
-          `${API_URL}/public/availability/?${params.toString()}`
-        );
-        const result = await response.json();
-
-        if (!response.ok) {
-          throw new Error(result.error || "Could not load appointment slots.");
-        }
-
-        if (active) {
-          setSlots(Array.isArray(result.slots) ? result.slots : []);
-        }
-      } catch (err) {
-        if (active) {
-          setError(
-            err instanceof Error ? err.message : "Could not load appointment slots."
-          );
-        }
-      } finally {
-        if (active) setLoadingSlots(false);
-      }
-    }
-
-    void loadSlots();
-
-    return () => {
-      active = false;
-    };
-  }, [doctor.id, organizationId, appointmentDate]);
-
-  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    const signal = actionSignal();
     event.preventDefault();
-    setError("");
-    setSuccess("");
-
-    if (!organizationId) {
-      setError("Please select a hospital or clinic.");
-      return;
+    if (!signal || inFlight.current || success) return;
+    const values = new FormData(event.currentTarget);
+    const inputs = Object.fromEntries(Array.from(values, ([key, value]) => [key, String(value).trim()]));
+    if (!organization || !dateValid || !slot?.is_available) {
+      setError("Choose a facility, an appointment date, and an available time."); return;
     }
-    if (!appointmentDate || !selectedSlot) {
-      setError("Please select an appointment date and time.");
-      return;
+    if (!inputs.patient_name || !inputs.patient_phone || !inputs.reason_for_visit) {
+      setError("Enter the patient name, phone number and reason for the visit."); return;
     }
-    if (visitType === "HOME" && !homeAddress.trim()) {
-      setError("Please enter the complete home visit address.");
-      return;
-    }
-
-    setSubmitting(true);
-
+    inFlight.current = true; setBusy(true); setError("");
     try {
-      const {
-        data: { session },
-        error: sessionError,
-      } = await supabase.auth.getSession();
-
-      if (sessionError) throw sessionError;
-      if (!session?.access_token) {
-        throw new Error("Your session has expired. Please sign in again.");
-      }
-
-      const response = await fetch(`${API_URL}/appointments/book/`, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          doctor_id: doctor.id,
-          organization_id: Number(organizationId),
-          appointment_date: appointmentDate,
-          start_time: selectedSlot,
-          visit_type: visitType,
-          patient_name: patientName.trim(),
-          patient_age: Number(patientAge),
-          patient_gender: patientGender,
-          patient_phone: patientPhone.trim(),
-          reason_for_visit: reason.trim(),
-          existing_conditions: existingConditions.trim(),
-          home_address: visitType === "HOME" ? homeAddress.trim() : "",
+      const result = await patientRequest<{ appointment?: { id: number; status: string } }>("/appointments/book/", {
+        method: "POST", signal, body: JSON.stringify({
+          doctor_id: doctor.id, organization_id: organization.id, appointment_date: date, start_time: slot.start_time,
+          scheduled_start: slot.scheduled_start,
+          visit_type: "HOSPITAL", patient_name: inputs.patient_name, patient_age: Number(inputs.patient_age),
+          patient_gender: inputs.patient_gender, patient_phone: inputs.patient_phone,
+          reason_for_visit: inputs.reason_for_visit, existing_conditions: inputs.existing_conditions,
         }),
       });
-
-      const result = await response.json();
-
-      if (!response.ok) {
-        if (response.status === 409) {
-          setSelectedSlot("");
-          throw new Error(
-            "Sorry! This slot has just been booked. Please select another time."
-          );
-        }
-        throw new Error(result.error || "Could not submit your appointment.");
+      if (!result.appointment?.id || result.appointment.status !== "PENDING") {
+        throw new Error("The request could not be confirmed. Check Appointments before retrying.");
       }
-
-      setSuccess("Your appointment request has been submitted and is pending doctor approval.");
-      window.setTimeout(() => onBookingSuccess(), 1400);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Something went wrong. Please try again."
-      );
+      setSuccess(true);
+    } catch (failure) {
+      if (signal.aborted) return;
+      if (failure instanceof ProtectedRequestError && failure.status === 409) {
+        setChoice(undefined);
+        setAvailabilityVersion(previous => previous + 1);
+        setError(`That time is no longer available. ${failure.message} Choose another time from the refreshed list.`);
+      } else {
+        setError(failure instanceof Error ? failure.message : "The request could not be confirmed. Check Appointments before retrying.");
+      }
     } finally {
-      setSubmitting(false);
+      inFlight.current = false;
+      if (!signal.aborted) setBusy(false);
     }
   }
 
-  return (
-    <main className={`booking-page ${theme}`}>
-      <header className="booking-header">
-        <button type="button" className="booking-back" onClick={onBack}>
-          ← Back
-        </button>
-        <button type="button" className="booking-brand" onClick={onBack}>
-          <span className="booking-logo">M</span>
-          <span>Mediqo<span className="booking-period">.</span></span>
-        </button>
-        <button type="button" className="booking-theme" onClick={onToggleTheme}>
-          {theme === "light" ? "🌙 Dark" : "☀️ Light"}
-        </button>
-      </header>
+  if (success) return <div className="patient-hub patient-stack">
+    <PatientHeader title="Appointment requested" />
+    <PatientPanel title="Pending doctor approval" icon={CheckCircle2}>
+      <p>Your appointment request with {doctor.name} through {organization?.name} was submitted for {displayDate(date)} at {slot && displayTime(slot.start_time)} ({scheduleZoneLabel(choice?.timezone)}).</p>
+      <div className="patient-actions"><Button onClick={onBookingSuccess}>View appointments</Button></div>
+    </PatientPanel>
+  </div>;
 
-      <div className="booking-container">
-        <div className="booking-heading">
-          <span className="booking-eyebrow">YOUR HEALTHCARE JOURNEY</span>
-          <h1>Book an appointment</h1>
-          <p>Choose your preferred hospital, date and available time.</p>
-        </div>
-
-        <section className="booking-doctor-card">
-          <div className="booking-doctor-avatar">
-            {doctor.name?.trim().charAt(0).toUpperCase() || "D"}
-          </div>
-          <div className="booking-doctor-info">
-            <span className="booking-label">APPOINTMENT WITH</span>
-            <h2>{doctor.name}</h2>
-            <p>{doctor.specialization} · {doctor.qualification}</p>
-            <p>{doctor.experience_years} years experience</p>
-          </div>
-          <div className="booking-fee">
-            <span>Consultation fee</span>
-            <strong>₹{doctor.consultation_fee}</strong>
-          </div>
-        </section>
-
-        {organizations.length === 0 ? (
-          <div className="booking-alert error">
-            This doctor is not currently linked to an approved hospital or clinic, so an appointment cannot be booked.
-          </div>
-        ) : (
-          <form className="booking-form" onSubmit={handleSubmit}>
-            <section className="booking-section">
-              <div className="booking-section-title">
-                <span>01</span>
-                <div>
-                  <h2>Choose your healthcare provider</h2>
-                  <p>Select the hospital or clinic for your appointment.</p>
-                </div>
-              </div>
-
-              <label className="booking-field">
-                <span>Hospital / Clinic <b>*</b></span>
-                <select
-                  value={organizationId}
-                  onChange={(event) => setOrganizationId(event.target.value)}
-                  required
-                >
-                  <option value="">Select a hospital or clinic</option>
-                  {organizations.map((organization) => (
-                    <option key={organization.id} value={organization.id}>
-                      {organization.name} — {organization.city}, {organization.state}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              {selectedOrganization && (
-                <div className="booking-provider-note">
-                  <span>📍</span>
-                  <div>
-                    <strong>{selectedOrganization.name}</strong>
-                    <small>{selectedOrganization.city}, {selectedOrganization.state}</small>
-                  </div>
-                </div>
-              )}
-            </section>
-
-            <section className="booking-section">
-              <div className="booking-section-title">
-                <span>02</span>
-                <div>
-                  <h2>Select date and time</h2>
-                  <p>Choose an available appointment slot.</p>
-                </div>
-              </div>
-
-              <label className="booking-field booking-date-field">
-                <span>Appointment date <b>*</b></span>
-                <input
-                  type="date"
-                  min={getTodayLocalDate()}
-                  value={appointmentDate}
-                  onChange={(event) => {
-                    setAppointmentDate(event.target.value);
-                    setSelectedSlot("");
-                  }}
-                  required
-                />
-              </label>
-
-              {appointmentDate && organizationId && (
-                <div className="booking-slots-area">
-                  <div className="booking-slots-heading">
-                    <strong>Available time slots</strong>
-                    {loadingSlots && <span>Loading slots...</span>}
-                  </div>
-
-                  {!loadingSlots && slots.length === 0 && (
-                    <p className="booking-empty-slots">
-                      No slots are scheduled for this date. Please try another date.
-                    </p>
-                  )}
-
-                  {slots.length > 0 && (
-                    <div className="booking-slot-legend" aria-label="Slot status legend">
-                      <span><i className="available-dot" /> Available</span>
-                      <span><i className="booked-dot" /> Booked</span>
-                      <span><i className="past-dot" /> Past</span>
-                    </div>
-                  )}
-
-                  <div className="booking-slot-grid">
-                    {slots.map((slot) => (
-                      <button
-                        key={`${slot.start_time}-${slot.end_time}`}
-                        type="button"
-                        disabled={!slot.is_available}
-                        aria-label={`${formatTime(slot.start_time)} to ${formatTime(slot.end_time)} — ${slot.status.toLowerCase()}`}
-                        className={`booking-slot ${slot.status.toLowerCase()} ${
-                          selectedSlot === slot.start_time ? "selected" : ""
-                        }`}
-                        onClick={() => setSelectedSlot(slot.start_time)}
-                      >
-                        <span>{formatTime(slot.start_time)}</span>
-                        <small>{slot.status === "AVAILABLE" ? "Available" : slot.status === "BOOKED" ? "Booked" : "Past"}</small>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            <section className="booking-section">
-              <div className="booking-section-title">
-                <span>03</span>
-                <div>
-                  <h2>Visit preference</h2>
-                  <p>Where would you like to meet the doctor?</p>
-                </div>
-              </div>
-
-              <div className="booking-visit-options">
-                <button
-                  type="button"
-                  className={`booking-visit-option ${visitType === "HOSPITAL" ? "selected" : ""}`}
-                  onClick={() => setVisitType("HOSPITAL")}
-                >
-                  <span className="booking-visit-icon">🏥</span>
-                  <span><strong>Hospital visit</strong><small>Visit the selected provider</small></span>
-                  <span className="booking-radio">{visitType === "HOSPITAL" ? "●" : "○"}</span>
-                </button>
-                <button
-                  type="button"
-                  className={`booking-visit-option ${visitType === "HOME" ? "selected" : ""}`}
-                  onClick={() => setVisitType("HOME")}
-                >
-                  <span className="booking-visit-icon">🏠</span>
-                  <span><strong>Home visit</strong><small>Request a doctor at your address</small></span>
-                  <span className="booking-radio">{visitType === "HOME" ? "●" : "○"}</span>
-                </button>
-              </div>
-
-              {visitType === "HOME" && (
-                <label className="booking-field booking-home-address">
-                  <span>Complete home address <b>*</b></span>
-                  <textarea
-                    rows={3}
-                    value={homeAddress}
-                    onChange={(event) => setHomeAddress(event.target.value)}
-                    placeholder="House/flat number, street, area, city, PIN code"
-                    required
-                  />
-                </label>
-              )}
-            </section>
-
-            <section className="booking-section">
-              <div className="booking-section-title">
-                <span>04</span>
-                <div>
-                  <h2>Patient information</h2>
-                  <p>Enter the details of the person receiving care.</p>
-                </div>
-              </div>
-
-              <div className="booking-fields-grid">
-                <label className="booking-field">
-                  <span>Full name <b>*</b></span>
-                  <input value={patientName} onChange={(event) => setPatientName(event.target.value)} placeholder="Patient's full name" required />
-                </label>
-                <label className="booking-field">
-                  <span>Age <b>*</b></span>
-                  <input type="number" min="1" max="120" value={patientAge} onChange={(event) => setPatientAge(event.target.value)} placeholder="Age" required />
-                </label>
-                <label className="booking-field">
-                  <span>Gender <b>*</b></span>
-                  <select value={patientGender} onChange={(event) => setPatientGender(event.target.value)} required>
-                    <option value="">Select gender</option>
-                    <option value="MALE">Male</option>
-                    <option value="FEMALE">Female</option>
-                    <option value="OTHER">Other</option>
-                  </select>
-                </label>
-                <label className="booking-field">
-                  <span>Phone number <b>*</b></span>
-                  <input type="tel" value={patientPhone} onChange={(event) => setPatientPhone(event.target.value)} placeholder="Contact number" pattern="[0-9+() -]{7,20}" required />
-                </label>
-              </div>
-
-              <label className="booking-field booking-full-field">
-                <span>Reason for visit <b>*</b></span>
-                <textarea rows={3} value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Briefly describe why you want to consult the doctor" required />
-              </label>
-
-              <label className="booking-field booking-full-field">
-                <span>Existing medical conditions <small>(optional)</small></span>
-                <textarea rows={2} value={existingConditions} onChange={(event) => setExistingConditions(event.target.value)} placeholder="Mention any existing conditions, allergies or relevant history" />
-              </label>
-            </section>
-
-            {error && <div className="booking-alert error" role="alert">{error}</div>}
-            {success && <div className="booking-alert success" role="status">{success}</div>}
-
-            <div className="booking-submit-row">
-              <p>Your request will remain pending until the doctor responds.</p>
-              <button
-                type="submit"
-                className="booking-submit"
-                disabled={submitting || loadingSlots || !selectedSlot}
-              >
-                {submitting ? "Submitting..." : "Confirm appointment request →"}
-              </button>
+  return <div className="patient-hub patient-stack">
+    <div><Button className="patient-back" variant="ghost" onClick={onBack}><ArrowLeft size={18} aria-hidden />Back to doctors</Button></div>
+    <PatientHeader title="Book an appointment" description="Choose a hospital or clinic and request an available appointment time." />
+    {!organizations.length ? <p className="patient-alert" role="status">This doctor has no approved hospital or clinic available for booking.</p>
+      : <form className="patient-booking" onSubmit={submit}>
+        <div className="patient-stack">
+          <PatientPanel title="Facility and time" icon={CalendarDays}>
+            <div className="patient-form-grid patient-form">
+              <label>Hospital or clinic<select className="ds-control" value={organizationId} required disabled={busy}
+                onChange={event => {
+                  const facility = organizations.find(org => String(org.id) === event.target.value);
+                  setOrganizationId(event.target.value);
+                  if (date < scheduleClock(facility?.timezone).date) setDate("");
+                  setChoice(undefined); setError("");
+                }}>
+                <option value="">Choose a facility</option>
+                {organizations.map(org => <option key={org.id} value={org.id}>{[org.name, org.city].filter(Boolean).join(" · ")}</option>)}
+              </select></label>
+              <label>Appointment date<input className="ds-control" type="date" value={date} min={today} required disabled={busy}
+                onChange={event => { setDate(event.target.value); setChoice(undefined); setError(""); }} /></label>
             </div>
-          </form>
-        )}
-      </div>
-    </main>
-  );
+            {organization && dateValid && <AppointmentSlots key={`${organizationId}/${date}/${availabilityVersion}`}
+              doctorId={doctor.id} organizationId={organization.id} date={date} timezone={organization.timezone} selected={slot} disabled={busy}
+              onSelect={(value, timezone) => { setChoice({ slot: value, timezone }); setError(""); }} />}
+          </PatientPanel>
+          <PatientPanel title="Patient details" icon={UserRound}>
+            <fieldset className="patient-form-grid patient-form booking-fields" disabled={busy}>
+              <label>Patient name<input className="ds-control" name="patient_name" autoComplete="name" maxLength={150} required /></label>
+              <label>Age<input className="ds-control" name="patient_age" type="number" min="0" max="120" step="1" required /></label>
+              <label>Gender<select className="ds-control" name="patient_gender" required defaultValue="">
+                <option value="" disabled>Select gender</option><option value="MALE">Male</option>
+                <option value="FEMALE">Female</option><option value="OTHER">Other</option></select></label>
+              <label>Phone number<input className="ds-control" name="patient_phone" type="tel" autoComplete="tel" maxLength={20} required /></label>
+              <label className="booking-wide">Reason for visit<textarea className="ds-control" name="reason_for_visit" rows={3} required /></label>
+              <label className="booking-wide">Existing conditions (optional)<textarea className="ds-control" name="existing_conditions" rows={2} /></label>
+            </fieldset>
+            <p><a href="/home-care" onClick={event => followLink(event)}>Looking for Home Care?</a></p>
+          </PatientPanel>
+        </div>
+        <div className="patient-stack booking-summary">
+          <PatientPanel title="Appointment summary" icon={Stethoscope}>
+            <h3>{doctor.name}</h3><p>{[doctor.specialization, doctor.qualification].filter(Boolean).join(" · ")}</p>
+            <ul className="booking-summary-items">
+              {organization && <li><Building2 size={18} aria-hidden />{organization.name}</li>}
+              {dateValid && <li><CalendarDays size={18} aria-hidden />{displayDate(date)}</li>}
+              {slot && <li><Clock3 size={18} aria-hidden />{displayTime(slot.start_time)}–{displayTime(slot.end_time)} · {scheduleZoneLabel(choice?.timezone)}</li>}
+            </ul>
+            {String(doctor.consultation_fee).trim() && <p className="booking-summary-fee"><span>Consultation fee</span><strong>₹{doctor.consultation_fee}</strong></p>}
+            <p className="patient-muted">The doctor will review your request after you submit it.</p>
+            <Feedback error={error} />
+            <Button className="booking-submit" type="submit" busy={busy}>{busy ? "Submitting request…" : "Request appointment"}</Button>
+          </PatientPanel>
+        </div>
+      </form>}
+  </div>;
 }

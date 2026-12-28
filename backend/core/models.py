@@ -1,6 +1,9 @@
 from django.utils import timezone
+from .scheduling_models import DoctorAvailabilityException, validate_scheduling_timezone
+from .roster_models import StaffLeave, StaffShift
 
 from django.contrib.auth.models import AbstractUser
+from django.core.exceptions import PermissionDenied
 from django.db import models
 
 
@@ -10,6 +13,7 @@ class User(AbstractUser):
         ORGANIZATION_ADMIN = "ORGANIZATION_ADMIN", "Organization Admin"
         DOCTOR = "DOCTOR", "Doctor"
         NURSE = "NURSE", "Nurse"
+        RECEPTIONIST = "RECEPTIONIST", "Receptionist"
         PATIENT = "PATIENT", "Patient"
 
     email = models.EmailField(unique=True)
@@ -38,6 +42,7 @@ class Organization(models.Model):
         PENDING = "PENDING", "Pending"
         APPROVED = "APPROVED", "Approved"
         REJECTED = "REJECTED", "Rejected"
+        SUSPENDED = "SUSPENDED", "Suspended"
 
     name = models.CharField(max_length=200)
     organization_type = models.CharField(
@@ -65,6 +70,12 @@ class Organization(models.Model):
         choices=VerificationStatus.choices,
         default=VerificationStatus.PENDING,
     )
+    description = models.TextField(blank=True)
+    logo_url = models.URLField(max_length=1000, blank=True)
+    cover_image_url = models.URLField(max_length=1000, blank=True)
+    facilities_and_services = models.JSONField(default=list, blank=True)
+    operating_hours = models.JSONField(default=dict, blank=True)
+    scheduling_timezone = models.CharField(max_length=64, default="UTC", validators=[validate_scheduling_timezone])
     created_by = models.ForeignKey(
         "core.User",
         on_delete=models.PROTECT,
@@ -147,6 +158,7 @@ class OrganizationMembership(models.Model):
         ORGANIZATION_ADMIN = "ORGANIZATION_ADMIN", "Organization Admin"
         DOCTOR = "DOCTOR", "Doctor"
         NURSE = "NURSE", "Nurse"
+        RECEPTIONIST = "RECEPTIONIST", "Receptionist"
 
     organization = models.ForeignKey(
         Organization,
@@ -212,6 +224,7 @@ class DoctorProfile(models.Model):
         default=0,
     )
     bio = models.TextField(blank=True)
+    profile_picture_url = models.URLField(max_length=1000, blank=True)
     is_verified = models.BooleanField(default=False)
 
     def __str__(self):
@@ -262,6 +275,7 @@ class DoctorAvailability(models.Model):
     start_time = models.TimeField()
     end_time = models.TimeField()
     slot_duration_minutes = models.PositiveSmallIntegerField(default=30)
+    breaks = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
 
     class Meta:
@@ -367,6 +381,10 @@ class Appointment(models.Model):
     appointment_date = models.DateField()
     start_time = models.TimeField()
     end_time = models.TimeField()
+    scheduled_start = models.DateTimeField(null=True, blank=True)
+    scheduled_end = models.DateTimeField(null=True, blank=True)
+    schedule_timezone = models.CharField(max_length=64, default="UTC", validators=[validate_scheduling_timezone])
+    home_care_managed = models.BooleanField(default=False, editable=False)
 
     visit_type = models.CharField(
         max_length=20,
@@ -395,17 +413,34 @@ class Appointment(models.Model):
 
     class Meta:
         ordering = ["-appointment_date", "-start_time"]
+        indexes = [
+            models.Index(fields=["patient", "scheduled_start"], name="appointment_patient_instant"),
+            models.Index(fields=["patient", "appointment_date"], name="appointment_patient_date"),
+        ]
         constraints = [
-    models.UniqueConstraint(
-        fields=["doctor", "appointment_date", "start_time"],
-        condition=models.Q(status__in=["PENDING", "CONFIRMED"]),
-        name="unique_active_doctor_appointment_start",
-    ),
-    models.CheckConstraint(
-        condition=models.Q(end_time__gt=models.F("start_time")),
-        name="appointment_end_after_start",
-    ),
-]
+            models.UniqueConstraint(
+                fields=["doctor", "appointment_date", "start_time"],
+                condition=models.Q(status__in=["PENDING", "CONFIRMED"], scheduled_start__isnull=True, home_care_managed=False),
+                name="unique_active_doctor_appointment_start",
+            ),
+            models.UniqueConstraint(
+                fields=["doctor", "scheduled_start"],
+                condition=models.Q(status__in=["PENDING", "CONFIRMED"], scheduled_start__isnull=False, home_care_managed=False),
+                name="unique_active_doctor_slot_instant",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(end_time__gt=models.F("start_time")),
+                name="appointment_end_after_start",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(scheduled_start__isnull=True, scheduled_end__isnull=True)
+                    | models.Q(scheduled_start__isnull=False, scheduled_end__isnull=False,
+                               scheduled_end__gt=models.F("scheduled_start"))
+                ),
+                name="appointment_valid_instants",
+            ),
+        ]
 
     def __str__(self):
         return (
@@ -459,6 +494,10 @@ class CareTask(models.Model):
         IN_PROGRESS = "IN_PROGRESS", "In Progress"
         COMPLETED = "COMPLETED", "Completed"
 
+    class Priority(models.TextChoices):
+        ROUTINE = "ROUTINE", "Routine"
+        URGENT = "URGENT", "Urgent"
+
     appointment = models.ForeignKey(
         Appointment,
         on_delete=models.CASCADE,
@@ -487,6 +526,16 @@ class CareTask(models.Model):
     )
     patient_name = models.CharField(max_length=150, blank=True)
     task_description = models.CharField(max_length=255)
+    instructions = models.TextField(blank=True)
+    priority = models.CharField(max_length=12, choices=Priority.choices, default=Priority.ROUTINE)
+    assigned_by = models.ForeignKey(
+        "core.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="issued_care_tasks",
+    )
+    reviewed_by = models.ForeignKey(
+        "core.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="reviewed_care_tasks",
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_notes = models.TextField(blank=True)
     vitals = models.JSONField(default=dict, blank=True)
     notes = models.TextField(blank=True)
     status = models.CharField(
@@ -502,3 +551,497 @@ class CareTask(models.Model):
 
     def __str__(self):
         return f"CareTask #{self.id} - {self.task_description} ({self.status})"
+
+
+class PatientVitals(models.Model):
+    """
+    Structured, append-only vital sign records for patient intake and triage.
+    """
+    patient = models.ForeignKey(
+        "core.User",
+        on_delete=models.CASCADE,
+        related_name="vital_records",
+    )
+    recorded_by = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="recorded_vitals",
+    )
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="patient_vitals",
+    )
+    appointment = models.ForeignKey(
+        Appointment,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="vitals_records",
+    )
+    systolic_bp = models.PositiveSmallIntegerField(null=True, blank=True)
+    diastolic_bp = models.PositiveSmallIntegerField(null=True, blank=True)
+    blood_pressure = models.CharField(max_length=20, blank=True)
+    heart_rate = models.PositiveSmallIntegerField(null=True, blank=True)
+    temperature = models.DecimalField(max_digits=4, decimal_places=1, null=True, blank=True)
+    oxygen_saturation = models.PositiveSmallIntegerField(null=True, blank=True)
+    respiratory_rate = models.PositiveSmallIntegerField(null=True, blank=True)
+    blood_glucose_mg_dl = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    height = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    weight = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    notes = models.TextField(blank=True)
+    recorded_at = models.DateTimeField(default=timezone.now)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-recorded_at"]
+
+    def __str__(self):
+        return f"Vitals for {self.patient.get_full_name() or self.patient.username} at {self.recorded_at.strftime('%Y-%m-%d %H:%M')}"
+
+
+class ConsultationNote(models.Model):
+    """
+    Structured clinical consultation notes authored by verified doctors.
+    """
+    patient = models.ForeignKey(
+        "core.User",
+        on_delete=models.CASCADE,
+        related_name="consultation_notes",
+    )
+    doctor = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.CASCADE,
+        related_name="consultation_notes",
+    )
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="consultation_notes",
+    )
+    appointment = models.ForeignKey(
+        Appointment,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="consultation_notes",
+    )
+    symptoms = models.TextField()
+    clinical_observations = models.TextField(blank=True)
+    diagnosis = models.TextField()
+    treatment_plan = models.TextField()
+    follow_up_date = models.DateField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Note for {self.patient.get_full_name() or self.patient.username} by Dr. {self.doctor.user.get_full_name()} ({self.created_at.strftime('%Y-%m-%d')})"
+
+
+class AuditLogQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise PermissionDenied("Audit events are append-only.")
+
+    def delete(self):
+        raise PermissionDenied("Audit events are append-only.")
+
+    def bulk_create(self, objs, batch_size=None, ignore_conflicts=False, update_conflicts=False,
+                    update_fields=None, unique_fields=None):
+        if update_conflicts:
+            raise PermissionDenied("Audit events are append-only.")
+        return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=ignore_conflicts)
+
+
+class AuditLog(models.Model):
+    """
+    Security and clinical action audit logging. Never logs raw credentials or secrets.
+    """
+    class Action(models.TextChoices):
+        CLINICAL_RECORD_CREATE = "CLINICAL_RECORD_CREATE", "Clinical Record Create"
+        CLINICAL_RECORD_VIEW = "CLINICAL_RECORD_VIEW", "Clinical Record View"
+        CLINICAL_RECORD_UPDATE = "CLINICAL_RECORD_UPDATE", "Clinical Record Update"
+        PRESCRIPTION_ISSUE = "PRESCRIPTION_ISSUE", "Prescription Issue"
+        CONSULTATION_COMPLETE = "CONSULTATION_COMPLETE", "Consultation Completed"
+        CARE_TASK_ASSIGN = "CARE_TASK_ASSIGN", "Care Task Assigned"
+        CARE_TASK_REASSIGN = "CARE_TASK_REASSIGN", "Care Task Reassigned"
+        CARE_TASK_COMPLETE = "CARE_TASK_COMPLETE", "Care Task Completed"
+        CARE_TASK_REVIEW = "CARE_TASK_REVIEW", "Care Task Reviewed"
+        MEDICATION_ORDER = "MEDICATION_ORDER", "Medication Order Authorized"
+        MEDICATION_ADMINISTER = "MEDICATION_ADMINISTER", "Medication Administration Recorded"
+        FOLLOW_UP_RECOMMEND = "FOLLOW_UP_RECOMMEND", "Follow-up Recommended"
+        APPOINTMENT_RESCHEDULE = "APPOINTMENT_RESCHEDULE", "Appointment Reschedule"
+        APPOINTMENT_BOOK = "APPOINTMENT_BOOK", "Appointment Booked"
+        HOME_CARE_CONFIGURATION = "HOME_CARE_CONFIGURATION", "Home Care Configuration"
+        HOME_CARE_TRANSITION = "HOME_CARE_TRANSITION", "Home Care Transition"
+        HOME_CARE_ESCALATION = "HOME_CARE_ESCALATION", "Home Care Escalation"
+        HOME_CARE_PLAN = "HOME_CARE_PLAN", "Home Care Plan"
+        APPOINTMENT_CANCEL = "APPOINTMENT_CANCEL", "Appointment Cancel"
+        STAFF_SHIFT_CREATE = "STAFF_SHIFT_CREATE", "Staff Shift Created"
+        STAFF_SHIFT_UPDATE = "STAFF_SHIFT_UPDATE", "Staff Shift Updated"
+        STAFF_SHIFT_CANCEL = "STAFF_SHIFT_CANCEL", "Staff Shift Cancelled"
+        STAFF_LEAVE_REQUEST = "STAFF_LEAVE_REQUEST", "Staff Leave Requested"
+        STAFF_LEAVE_DECISION = "STAFF_LEAVE_DECISION", "Staff Leave Decision"
+        QUEUE_TRANSITION = "QUEUE_TRANSITION", "Clinical Queue Transition"
+        UNAUTHORIZED_ACCESS_ATTEMPT = "UNAUTHORIZED_ACCESS_ATTEMPT", "Unauthorized Access Attempt"
+        STORY_PUBLISH = "STORY_PUBLISH", "Story Publish"
+        STORY_MODERATE = "STORY_MODERATE", "Story Moderate"
+        STORY_TAKE_DOWN = "STORY_TAKE_DOWN", "Story Take Down"
+        STORY_EDIT = "STORY_EDIT", "Story Draft Edited"
+        STORY_SUBMIT = "STORY_SUBMIT", "Story Submitted for Review"
+        STORY_CONSENT_WITHDRAW = "STORY_CONSENT_WITHDRAW", "Story Consent Withdrawn"
+        DOCUMENT_UPLOAD = "DOCUMENT_UPLOAD", "Document Upload"
+        DOCUMENT_UPLOAD_FAILED = "DOCUMENT_UPLOAD_FAILED", "Document Upload Failed"
+        DOCUMENT_VIEW = "DOCUMENT_VIEW", "Document View"
+        DOCUMENT_DOWNLOAD = "DOCUMENT_DOWNLOAD", "Legacy Document Link Issued"
+        DOCUMENT_ACCESS_REQUESTED = "DOCUMENT_ACCESS_REQUESTED", "Document Access Requested"
+        DOCUMENT_ACCESS_DENIED = "DOCUMENT_ACCESS_DENIED", "Document Access Denied"
+        DOCUMENT_ACCESS_AUTHORIZED = "DOCUMENT_ACCESS_AUTHORIZED", "Document Access Authorized"
+        DOCUMENT_TRANSFER_STARTED = "DOCUMENT_TRANSFER_STARTED", "Document Transfer Started"
+        DOCUMENT_TRANSFER_COMPLETED = "DOCUMENT_TRANSFER_COMPLETED", "Document Stream Completed"
+        DOCUMENT_TRANSFER_FAILED = "DOCUMENT_TRANSFER_FAILED", "Document Transfer Failed"
+        DOCUMENT_UPDATE = "DOCUMENT_UPDATE", "Document Update"
+        DOCUMENT_DELETE = "DOCUMENT_DELETE", "Legacy Document Removal"
+        DOCUMENT_ARCHIVE = "DOCUMENT_ARCHIVE", "Document Archived"
+        DOCUMENT_STORAGE_REMOVED = "DOCUMENT_STORAGE_REMOVED", "Document Object Confirmed Absent"
+        DOCUMENT_STORAGE_FAILED = "DOCUMENT_STORAGE_FAILED", "Document Storage Cleanup Failed"
+        DOCUMENT_SCAN_CLEAN = "DOCUMENT_SCAN_CLEAN", "Vault Security Scan Passed"
+        DOCUMENT_SCAN_QUARANTINE = "DOCUMENT_SCAN_QUARANTINE", "Vault Security Scan Quarantined"
+        DOCTOR_ACCESS_GRANT = "DOCTOR_ACCESS_GRANT", "Doctor Access Grant"
+        DOCTOR_ACCESS_REVOKE = "DOCTOR_ACCESS_REVOKE", "Doctor Access Revoke"
+        STAFF_INVITATION_CREATE = "STAFF_INVITATION_CREATE", "Staff Invitation Created"
+        STAFF_INVITATION_ACCEPT = "STAFF_INVITATION_ACCEPT", "Staff Invitation Accepted"
+        STAFF_INVITATION_CANCEL = "STAFF_INVITATION_CANCEL", "Staff Invitation Cancelled"
+        STAFF_MEMBERSHIP_CHANGE = "STAFF_MEMBERSHIP_CHANGE", "Staff Membership Changed"
+        ORGANIZATION_ANNOUNCEMENT_CHANGE = "ORGANIZATION_ANNOUNCEMENT_CHANGE", "Organization Announcement Changed"
+        PLATFORM_CASE_CHANGE = "PLATFORM_CASE_CHANGE", "Platform Governance Change"
+
+    action = models.CharField(max_length=50, choices=Action.choices)
+    actor = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+    )
+    actor_role = models.CharField(max_length=30, blank=True)
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+    )
+    target_model = models.CharField(max_length=50, blank=True)
+    target_id = models.CharField(max_length=50, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    user_agent = models.CharField(max_length=255, blank=True)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    objects = AuditLogQuerySet.as_manager()
+
+    class Meta:
+        ordering = ["-created_at"]
+        base_manager_name = "objects"
+
+    def save(self, **kwargs):
+        if not self._state.adding or kwargs.get("force_update") or kwargs.get("update_fields"):
+            raise PermissionDenied("Audit events are append-only.")
+        kwargs["force_insert"] = True
+        return super().save(**kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise PermissionDenied("Audit events are append-only.")
+
+    def __str__(self):
+        return f"AuditLog [{self.action}] by {self.actor or 'Anonymous'} at {self.created_at.strftime('%Y-%m-%d %H:%M:%S')}"
+
+
+class HealthcareStory(models.Model):
+    """
+    Public healthcare stories, announcements, awareness campaigns, and verified patient success stories.
+    """
+    class Category(models.TextChoices):
+        MEDICAL_CAMP = "MEDICAL_CAMP", "Medical Camp"
+        HEALTH_AWARENESS = "HEALTH_AWARENESS", "Health Awareness"
+        HOSPITAL_ANNOUNCEMENT = "HOSPITAL_ANNOUNCEMENT", "Hospital Announcement"
+        DOCTOR_INTRODUCTION = "DOCTOR_INTRODUCTION", "Doctor Introduction"
+        NEW_FACILITY = "NEW_FACILITY", "New Facility & Service"
+        HEALTHCARE_ACHIEVEMENT = "HEALTHCARE_ACHIEVEMENT", "Healthcare Achievement"
+        EDUCATIONAL_CONTENT = "EDUCATIONAL_CONTENT", "Educational Content"
+        PATIENT_SUCCESS_STORY = "PATIENT_SUCCESS_STORY", "Patient Success Story"
+
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT", "Draft"
+        PENDING_REVIEW = "PENDING_REVIEW", "Pending Review"
+        PUBLISHED = "PUBLISHED", "Published"
+        REJECTED = "REJECTED", "Rejected"
+        ARCHIVED = "ARCHIVED", "Archived"
+
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="healthcare_stories",
+    )
+    author = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="authored_stories",
+    )
+    title = models.CharField(max_length=255)
+    slug = models.SlugField(max_length=280, blank=True)
+    description = models.TextField()
+    category = models.CharField(
+        max_length=40,
+        choices=Category.choices,
+        default=Category.HEALTH_AWARENESS,
+    )
+    cover_image_url = models.URLField(max_length=1000, blank=True)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.DRAFT,
+    )
+    patient_consent_confirmed = models.BooleanField(
+        default=False,
+        help_text="Explicit confirmation that informed consent was obtained for patient success stories."
+    )
+    moderation_notes = models.TextField(blank=True)
+    moderated_by = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="moderated_stories",
+    )
+    published_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-published_at", "-created_at"]
+
+    def __str__(self):
+        return f"{self.title} ({self.organization.name}) - {self.status}"
+
+
+class MedicalDocument(models.Model):
+    """
+    Patient Health Vault document records (prescriptions, lab tests, scans, summaries).
+    Binary objects stored in private Supabase Storage; never publicly accessible.
+    """
+    class Category(models.TextChoices):
+        PRESCRIPTION = "PRESCRIPTION", "Prescription"
+        BLOOD_TEST = "BLOOD_TEST", "Blood Test Report"
+        LAB_REPORT = "LAB_REPORT", "Laboratory Report"
+        X_RAY = "X_RAY", "X-ray Image"
+        MRI_SCAN = "MRI_SCAN", "MRI Scan"
+        CT_SCAN = "CT_SCAN", "CT Scan"
+        ULTRASOUND = "ULTRASOUND", "Ultrasound Report"
+        ECG_REPORT = "ECG_REPORT", "ECG Report"
+        MEDICAL_BILL = "MEDICAL_BILL", "Medical Bill or Invoice"
+        DISCHARGE_SUMMARY = "DISCHARGE_SUMMARY", "Discharge Summary"
+        MEDICAL_CERTIFICATE = "MEDICAL_CERTIFICATE", "Medical Certificate"
+        OTHER = "OTHER", "Other Medical Document"
+
+    class ScanStatus(models.TextChoices):
+        PENDING = "PENDING", "Awaiting security scan"
+        CLEAN = "CLEAN", "Available"
+        QUARANTINED = "QUARANTINED", "Unavailable after security scan"
+
+    patient = models.ForeignKey(
+        "core.User",
+        on_delete=models.CASCADE,
+        related_name="medical_documents",
+    )
+    uploaded_by = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="uploaded_medical_documents",
+    )
+    title = models.CharField(max_length=255)
+    category = models.CharField(
+        max_length=50,
+        choices=Category.choices,
+        default=Category.OTHER,
+    )
+    description = models.TextField(blank=True)
+    document_date = models.DateField(default=timezone.localdate)
+
+    related_doctor = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="associated_medical_documents",
+    )
+    related_organization = models.ForeignKey(
+        Organization,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="associated_medical_documents",
+    )
+    related_appointment = models.ForeignKey(
+        Appointment,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="medical_documents",
+    )
+
+    storage_path = models.CharField(max_length=500, unique=True)
+    file_name = models.CharField(max_length=255)
+    file_type = models.CharField(max_length=100)
+    file_size = models.PositiveIntegerField(help_text="File size in bytes")
+    scan_status = models.CharField(max_length=16, choices=ScanStatus.choices, default=ScanStatus.PENDING, editable=False)
+    scan_next_attempt_at = models.DateTimeField(default=timezone.now, null=True, editable=False)
+    scan_attempts = models.PositiveIntegerField(default=0, editable=False)
+    scan_claim = models.UUIDField(null=True, editable=False)
+    scan_checked_at = models.DateTimeField(null=True, editable=False)
+    scan_error = models.CharField(max_length=32, blank=True, editable=False)
+    scan_source_sha256 = models.CharField(max_length=64, blank=True, editable=False)
+    scan_chunk_digests = models.JSONField(default=list, editable=False)
+
+    is_archived = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-document_date", "-created_at"]
+        indexes = [
+            models.Index(fields=["patient", "category"]),
+            models.Index(fields=["patient", "document_date"]),
+            models.Index(fields=["scan_next_attempt_at", "id"], condition=models.Q(scan_status="PENDING", is_archived=False),
+                         name="vault_scan_ready_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.title} ({self.get_category_display()}) - {self.patient.get_full_name() or self.patient.username}"
+
+
+class VaultStorageOperation(models.Model):
+    class Kind(models.TextChoices):
+        UPLOAD_CLEANUP = "UPLOAD_CLEANUP", "Incomplete upload cleanup"
+        DOCUMENT_DELETE = "DOCUMENT_DELETE", "Archived document deletion"
+
+    storage_path = models.CharField(max_length=500)
+    kind = models.CharField(max_length=24, choices=Kind.choices)
+    document = models.ForeignKey(MedicalDocument, on_delete=models.SET_NULL, null=True, blank=True)
+    ready_after = models.DateTimeField(default=timezone.now)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    attempts = models.PositiveIntegerField(default=0)
+    last_error = models.CharField(max_length=40, blank=True)
+    manual_review = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["storage_path", "kind"], name="unique_vault_storage_operation"),
+        ]
+        indexes = [models.Index(fields=["completed_at", "ready_after"], name="vault_storage_pending_idx")]
+
+
+class DoctorAccessPermission(models.Model):
+    """
+    Explicit, patient-controlled access grant allowing a verified doctor to inspect Health Vault documents.
+    Immediately revocable at any time by the patient.
+    """
+    class Scope(models.TextChoices):
+        FULL_VAULT = "FULL_VAULT", "Full Health Vault (All documents, records, timeline)"
+        DOCUMENTS_ONLY = "DOCUMENTS_ONLY", "Medical Documents Only"
+        REPORTS_ONLY = "REPORTS_ONLY", "Lab & Diagnostic Reports Only"
+        PRESCRIPTIONS_ONLY = "PRESCRIPTIONS_ONLY", "Prescriptions Only"
+
+    class Status(models.TextChoices):
+        ACTIVE = "ACTIVE", "Active"
+        REVOKED = "REVOKED", "Revoked"
+        EXPIRED = "EXPIRED", "Expired"
+
+    patient = models.ForeignKey(
+        "core.User",
+        on_delete=models.CASCADE,
+        related_name="granted_doctor_accesses",
+    )
+    doctor = models.ForeignKey(
+        DoctorProfile,
+        on_delete=models.CASCADE,
+        related_name="received_patient_accesses",
+    )
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="patient_access_grants",
+    )
+    scope = models.CharField(
+        max_length=50,
+        choices=Scope.choices,
+        default=Scope.FULL_VAULT,
+    )
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.ACTIVE,
+    )
+    granted_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        "core.User",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="revoked_access_grants",
+    )
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-granted_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["patient", "doctor"],
+                condition=models.Q(status="ACTIVE"),
+                name="unique_active_patient_doctor_grant",
+            )
+        ]
+
+    def __str__(self):
+        return f"Access: {self.patient.username} -> Dr. {self.doctor.user.get_full_name()} ({self.status} - {self.scope})"
+
+
+from .connected_models import (  # noqa: E402,F401
+    ConsultationDraft,
+    EncounterMessage,
+    FollowUpRecommendation,
+    MedicationAdministration,
+    MedicationOrder,
+    PrescriptionTemplate,
+)
+
+
+from .queue_models import EncounterQueue, InAppNotification
+from .organization_operations_models import StaffInvitation, StaffDepartment, OrganizationAnnouncement, OrganizationAnnouncementRead
+from .patient_hub_models import (
+    AppointmentFeedback, ComplaintUpdate, EmergencyProfile, MedicationReminderOccurrence,
+    MedicationReminderPlan, PatientComplaint, PatientFavorite, PatientNotificationPreference,
+)
+from .homecare_clinical_models import HomeCareEscalation
+from .home_recurring_models import HomeCareOccurrence, HomeCarePlan
+from .home_catalogue_models import HomeCareCoverage, HomeCareEligibility, HomeCareService
+from .homecare_models import HomeCareAssignment, HomeCareClarification, HomeCareVisit
+from .governance_cases_models import GovernanceCase, GovernanceCaseEvent
+from .governance_verification_models import CredentialReview, OrganizationApplicationFollowup, VerificationDecision, VerificationEvidence
+from .platform_models import PlatformAnnouncement, PlatformAnnouncementRead, PlatformFeature, PlatformGrant, PlatformServiceCategory, PlatformSettings
+from .worker_models import ScheduledJobState

@@ -1,0 +1,85 @@
+
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <defs>
+    <linearGradient id="m1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#9cefff"/>
+      <stop offset="40%" stop-color="#4048ff"/>
+      <stop offset="100%" stop-color="#080e65"/>
+    </linearGradient>
+
+    <linearGradient id="m2" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0055ef"/>
+      <stop offset="100%" stop-color="#00f5ff"/>
+    </linearGradient>
+
+    <linearGradient id="m3" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1028ad"/>
+      <stop offset="100%" stop-color="#00efff"/>
+    </linearGradient>
+
+    <linearGradient id="m4" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#06347d"/>
+      <stop offset="60%" stop-color="#5520e8"/>
+      <stop offset="100%" stop-color="#d94bff"/>
+    </linearGradient>
+
+    <linearGradient id="orbit" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00f5ff"/>
+      <stop offset="45%" stop-color="#326aff"/>
+      <stop offset="75%" stop-color="#db72ff"/>
+      <stop offset="100%" stop-color="#00edff"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Background -->
+  <rect width="200" height="200" rx="40" fill="#050622"/>
+
+  <!-- Left pillar -->
+  <path d="M28 66 Q28 42 49 48 L61 67 V132
+           Q61 142 35 155 Q28 157 28 143Z"
+        fill="url(#m3)"/>
+
+  <!-- Right pillar -->
+  <path d="M139 65 Q158 39 169 68 V139
+           Q169 150 146 164 Q139 168 139 154Z"
+        fill="url(#m4)"/>
+
+  <!-- Right ribbon -->
+  <path d="M88 97 L140 47 Q160 29 169 55
+           L169 72 Q161 58 150 70 L113 112Z"
+        fill="url(#m2)"/>
+
+  <!-- Left ribbon -->
+  <path d="M28 76 V60 Q28 30 50 36
+           Q59 37 70 48 L125 103 L104 128
+           Q100 133 94 127 L47 80 Q35 67 28 76Z"
+        fill="url(#m1)"/>
+
+  <!-- Orbital ring -->
+  <ellipse cx="100" cy="102" rx="96" ry="39"
+           transform="rotate(-30 100 102)"
+           fill="none" stroke="url(#orbit)"
+           stroke-width="3"/>
+
+  <!-- Orbital node -->
+  <circle cx="49" cy="153" r="7" fill="#00d9ff"/>
+
+  <!-- Heartbeat -->
+  <path d="M62 108 H79 L83 103 L88 112
+           L96 90 L104 121 L111 104 L115 108 H136"
+        fill="none" stroke="#a5ffff"
+        stroke-width="2.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"/>
+
+  <!-- Medical cross -->
+  <path d="M164 18 H172 V27 H181 V35
+           H172 V44 H164 V35 H155 V27 H164Z"
+        fill="#00e5ff" stroke="#00e5ff"
+        stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Sparkle -->
+  <path d="M153 132 l2 -5 2 5 5 2
+           -5 2 -2 5 -2 -5 -5 -2Z"
+        fill="#f2caff"/>
+</svg>

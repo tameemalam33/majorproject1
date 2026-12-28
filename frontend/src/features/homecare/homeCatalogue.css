@@ -1,0 +1,12 @@
+.home-catalogue-results { display: grid; gap: 1rem; }
+.home-catalogue-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr)); gap: 1rem; }
+.home-catalogue-emergency { background: var(--surface); border: 1px solid var(--border); border-inline-start: 4px solid var(--action); border-radius: var(--radius-sm); margin: 0; padding: .75rem 1rem; }
+.home-catalogue :is(h2,p) { overflow-wrap: anywhere; }
+.home-config-form :is(fieldset, label) { min-width: 0; }
+.home-config-form :is(select,input,textarea) { width: 100%; }
+.home-config-hours { display: grid; gap: .7rem; padding: .75rem; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.home-config-day { display: grid; grid-template-columns: minmax(5.75rem, .75fr) minmax(0, 2fr); gap: .5rem; align-items: start; }
+.home-config-window { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; gap: .35rem; align-items: end; }
+.home-config-check { display: flex !important; align-items: center; gap: .55rem; }
+.home-config-check input { flex: 0 0 auto; width: auto; }
+@media (max-width: 560px) { .home-config-day { grid-template-columns: 1fr; } }

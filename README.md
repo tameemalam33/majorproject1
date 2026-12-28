@@ -145,10 +145,22 @@ Visit `http://localhost:5173` in your browser.
 ## 🧪 Testing
 
 ### Run Backend Automated Tests
+
+Use development settings configured for an isolated test database.
+
 ```bash
 cd backend
-python manage.py test core --keepdb
+python manage.py test core
 ```
+
+Standard discovery includes the original security, tenant, clinical, publishing,
+and Vault suites, plus the Phase 5.1A and Phase 5.1B regression suites. Run the
+Storage, audit and publishing regressions with `python manage.py test core.test_phase_51b`.
+
+See [Clinical and Health Vault authorization](backend/CLINICAL_AUTHORIZATION.md)
+for the endpoint policies and compatibility rules.
+See [Phase 5.1B operations](backend/PHASE_51B_OPERATIONS.md) for Storage policy
+setup, recovery commands and isolated integration verification.
 
 ### Build Frontend Production Assets
 ```bash

@@ -1,396 +1,126 @@
-import { useCallback, useEffect, useState } from "react";
-import { supabase } from "../../lib/supabase";
+import { useState } from "react";
+import { Building2, CalendarDays, Clock3, Stethoscope } from "lucide-react";
+import { navigate, useLocation } from "../../app/navigation";
+import { Button, Dialog } from "../../components/ui";
+import { appointmentStatus, displayDate, displayTime } from "../patient/patientData";
+import { EmptyState, Feedback, PatientHeader, PatientLink, PatientResult, StatusBadge } from "../patient/PatientUI";
+import { patientRequest, useActionSignal, usePatientResource } from "../patient/patientRequest";
 import AppointmentDetails, { type AppointmentDetailData } from "./AppointmentDetails";
+import AppointmentReschedule from "./AppointmentReschedule";
+import { isFutureVisit, scheduleZoneLabel } from "./scheduleData";
 
-const API_URL = "http://127.0.0.1:8000/api";
+const views = [
+  ["upcoming", "Upcoming"], ["pending", "Pending"], ["confirmed", "Confirmed"], ["completed", "Completed"],
+  ["previous", "Previous"], ["cancelled", "Cancelled"], ["all", "All appointments"],
+] as const;
 
-interface AppointmentHistoryProps {
-  onBookNew?: () => void;
-  colors: {
-    bg: string;
-    card: string;
-    cardSubtle: string;
-    border: string;
-    text: string;
-    muted: string;
-    primary: string;
-    coral: string;
-    coralSubtle: string;
-    mint: string;
-    mintText: string;
-  };
-}
-
-export default function AppointmentHistory({
-  onBookNew,
-  colors,
-}: AppointmentHistoryProps) {
-  const [appointments, setAppointments] = useState<AppointmentDetailData[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [activeFilter, setActiveFilter] = useState<string>("ALL");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [selectedAppointment, setSelectedAppointment] =
-    useState<AppointmentDetailData | null>(null);
-  const [cancellingId, setCancellingId] = useState<number | null>(null);
-  const [message, setMessage] = useState<{ text: string; type: "success" | "error" } | null>(
-    null
-  );
-
-  const loadAppointments = useCallback(async () => {
-    setLoading(true);
-    try {
-      const {
-        data: { session },
-        error,
-      } = await supabase.auth.getSession();
-      if (error || !session?.access_token) {
-        throw new Error("Please log in to view appointments.");
-      }
-
-      const res = await fetch(`${API_URL}/patient/appointments/`, {
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-        },
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Failed to load appointments.");
-      setAppointments(data.appointments || []);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Error fetching appointments.";
-      setMessage({ text: msg, type: "error" });
-    } finally {
-      setLoading(false);
+export default function AppointmentHistory() {
+  const location = useLocation();
+  const params = new URL(location, window.location.origin).searchParams;
+  const view = params.get("view") ?? "upcoming";
+  const requested = params.get("appointment");
+  const query = usePatientResource<{ appointments: AppointmentDetailData[] }>("/patient/appointments/");
+  const [selected, setSelected] = useState<number | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState<AppointmentDetailData>();
+  const [rescheduling, setRescheduling] = useState<AppointmentDetailData>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const actionSignal = useActionSignal();
+  const appointments = query.data?.appointments ?? [];
+  const detail = appointments.find(appointment =>
+    appointment.id === selected || (selected === null && requested !== dismissed && String(appointment.id) === requested));
+  const now = new Date();
+  const upcoming = (appointment: AppointmentDetailData) =>
+    isFutureVisit({ ...appointment, timezone: appointment.timezone ?? appointment.organization.timezone }, now);
+  const visible = appointments.filter(appointment => {
+    switch (view) {
+      case "upcoming": return upcoming(appointment);
+      case "previous": return !upcoming(appointment);
+      case "pending": return appointment.status === "PENDING";
+      case "confirmed": return appointment.status === "CONFIRMED";
+      case "completed": return appointment.status === "COMPLETED";
+      case "cancelled": return appointment.status === "CANCELLED" || appointment.status === "REJECTED";
+      default: return true;
     }
-  }, []);
-
-  useEffect(() => {
-    void loadAppointments();
-  }, [loadAppointments]);
-
-  const handleCancelAppointment = async (appointmentId: number) => {
-    const confirmed = window.confirm(
-      "Are you sure you want to cancel this appointment? This action cannot be undone."
-    );
-    if (!confirmed) return;
-
-    setCancellingId(appointmentId);
-    try {
-      const {
-        data: { session },
-        error,
-      } = await supabase.auth.getSession();
-      if (error || !session?.access_token) {
-        throw new Error("Session expired. Please log in again.");
-      }
-
-      const res = await fetch(
-        `${API_URL}/patient/appointments/${appointmentId}/cancel/`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${session.access_token}`,
-          },
-        }
-      );
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Could not cancel appointment.");
-
-      setMessage({ text: "Appointment cancelled successfully.", type: "success" });
-      setSelectedAppointment(null);
-      await loadAppointments();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Cancellation failed.";
-      setMessage({ text: msg, type: "error" });
-    } finally {
-      setCancellingId(null);
-    }
-  };
-
-  const filteredAppointments = appointments.filter((app) => {
-    const matchesFilter =
-      activeFilter === "ALL" ||
-      (activeFilter === "UPCOMING" &&
-        ["PENDING", "CONFIRMED"].includes(app.status)) ||
-      app.status === activeFilter;
-
-    const docName = app.doctor?.name || "";
-    const orgName = app.organization?.name || "";
-    const matchesSearch =
-      searchQuery.trim() === "" ||
-      docName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      orgName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      app.appointment_date.includes(searchQuery.trim());
-
-    return matchesFilter && matchesSearch;
+  });
+  if (view === "upcoming") visible.sort((left, right) => {
+    if (left.scheduled_start && right.scheduled_start) return Date.parse(left.scheduled_start) - Date.parse(right.scheduled_start);
+    return left.appointment_date.localeCompare(right.appointment_date) || left.start_time.localeCompare(right.start_time);
   });
 
-  return (
-    <div>
-      {/* Toast Alert */}
-      {message && (
-        <div
-          style={{
-            padding: "12px 18px",
-            borderRadius: 8,
-            backgroundColor: message.type === "success" ? colors.mint : colors.coralSubtle,
-            color: message.type === "success" ? colors.mintText : colors.coral,
-            marginBottom: 20,
-            fontSize: 14,
-            fontWeight: 600,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <span>{message.text}</span>
-          <button
-            onClick={() => setMessage(null)}
-            style={{ background: "none", border: "none", cursor: "pointer", fontSize: 16 }}
-          >
-            ✕
-          </button>
-        </div>
-      )}
+  function dismiss() {
+    setSelected(null);
+    setDismissed(requested);
+  }
 
-      {/* Controls Bar */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 16,
-          marginBottom: 24,
-        }}
-      >
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-          {["ALL", "UPCOMING", "PENDING", "CONFIRMED", "COMPLETED", "CANCELLED"].map(
-            (tab) => (
-              <button
-                key={tab}
-                onClick={() => setActiveFilter(tab)}
-                style={{
-                  padding: "8px 16px",
-                  borderRadius: 8,
-                  border: `1px solid ${colors.border}`,
-                  backgroundColor:
-                    activeFilter === tab ? colors.primary : colors.card,
-                  color: activeFilter === tab ? "#ffffff" : colors.text,
-                  fontSize: 13,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                {tab}
-              </button>
-            )
-          )}
-        </div>
+  async function cancel() {
+    const signal = actionSignal();
+    if (!signal || !cancelling || busy) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await patientRequest(`/patient/appointments/${cancelling.id}/cancel/`, { method: "POST", signal });
+      if (!signal.aborted) {
+        dismiss(); setCancelling(undefined);
+        setMessage("Your appointment was cancelled.");
+        query.reload();
+      }
+    } catch (failure) {
+      if (!signal.aborted) setError(failure instanceof Error ? failure.message : "Could not cancel this appointment.");
+    } finally {
+      if (!signal.aborted) setBusy(false);
+    }
+  }
 
-        <div style={{ display: "flex", gap: 12 }}>
-          <input
-            type="text"
-            placeholder="Search doctor, hospital, or date..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            style={{
-              padding: "9px 14px",
-              borderRadius: 8,
-              border: `1px solid ${colors.border}`,
-              backgroundColor: colors.card,
-              color: colors.text,
-              fontSize: 13,
-              width: 250,
-              outline: "none",
-            }}
-          />
+  function confirmCancellation(appointment: AppointmentDetailData) {
+    setError("");
+    setCancelling(appointment);
+  }
 
-          {onBookNew && (
-            <button
-              onClick={onBookNew}
-              style={{
-                padding: "9px 18px",
-                borderRadius: 8,
-                border: "none",
-                backgroundColor: colors.primary,
-                color: "#ffffff",
-                fontSize: 13,
-                fontWeight: 700,
-                cursor: "pointer",
-              }}
-            >
-              + Book New Visit
-            </button>
-          )}
+  return <div className="patient-stack">
+    <PatientHeader title="Appointments" description="Track your requests, see upcoming visits, and review your appointment history." actions={
+      <PatientLink section="doctors" className="ds-button primary"><Stethoscope size={18} aria-hidden />Find a doctor</PatientLink>} />
+    <nav className="patient-filter-tabs" aria-label="Appointment views">{views.map(([id, label]) =>
+      <PatientLink key={id} section="appointments" query={`?view=${id}`} current={view === id}
+        className={view === id ? "ds-button secondary" : "ds-button ghost"}>{label}</PatientLink>)}</nav>
+    <Feedback message={message} />
+    <PatientResult {...query} label="Loading your appointments…">
+      {requested && dismissed !== requested && !appointments.some(appointment => String(appointment.id) === requested) &&
+        <p className="patient-alert" role="status">This appointment is unavailable.</p>}
+      {visible.length ? <ul className="patient-appointment-list">{visible.map(appointment => <li key={appointment.id} className="ds-card patient-appointment">
+        <span className="patient-icon"><CalendarDays size={23} aria-hidden /></span>
+        <div className="patient-appointment-identity">
+          <h2>{appointment.doctor.name}</h2><p>{appointment.doctor.specialization}</p>
+          <p><Building2 size={15} aria-hidden />{appointment.organization.name}</p>
         </div>
+        <div className="patient-appointment-time"><strong>{displayDate(appointment.appointment_date)}</strong>
+          <span><Clock3 size={15} aria-hidden />{displayTime(appointment.start_time)}–{displayTime(appointment.end_time)}</span>
+          <small>{scheduleZoneLabel(appointment.timezone ?? appointment.organization.timezone)}</small>
+        </div>
+        <div className="patient-appointment-actions">
+          <StatusBadge value={appointment.status} label={appointmentStatus(appointment.status)} />
+          <Button variant="outline" onClick={() => setSelected(appointment.id)} aria-label={`View appointment with ${appointment.doctor.name} on ${displayDate(appointment.appointment_date)}`}>View details</Button>
+        </div>
+      </li>)}</ul> : <div className="ds-card patient-panel"><EmptyState icon={CalendarDays} title="No appointments in this view">
+        {view === "upcoming" ? "Find a doctor to request your next visit." : "Choose another view to see your other appointments."}
+      </EmptyState></div>}
+    </PatientResult>
+    {detail && !cancelling && !rescheduling && <AppointmentDetails appointment={detail} onClose={dismiss}
+      onCancel={upcoming(detail) ? () => confirmCancellation(detail) : undefined}
+      onReschedule={upcoming(detail) ? () => setRescheduling(detail) : undefined}
+      onBookAgain={!upcoming(detail) ? () => navigate("/book/" + detail.doctor.id) : undefined} />}
+    {rescheduling && <AppointmentReschedule appointment={rescheduling} onDismiss={() => setRescheduling(undefined)}
+      onSaved={text => {
+        dismiss(); setRescheduling(undefined);
+        setMessage(text); query.reload();
+      }} />}
+    {cancelling && <Dialog title="Cancel this appointment?" busy={busy} onDismiss={() => setCancelling(undefined)}>
+      <div className="patient-stack"><p>{cancelling.doctor.name} · {displayDate(cancelling.appointment_date)} at {displayTime(cancelling.start_time)}</p>
+        <Feedback error={error} />
+        <div className="ds-dialog-actions"><Button variant="outline" autoFocus disabled={busy} onClick={() => setCancelling(undefined)}>Keep appointment</Button>
+          <Button variant="destructive" busy={busy} onClick={() => void cancel()}>{busy ? "Cancelling…" : "Confirm cancellation"}</Button></div>
       </div>
-
-      {/* Content */}
-      {loading ? (
-        <div style={{ padding: 48, textAlign: "center", color: colors.muted }}>
-          Loading your appointments...
-        </div>
-      ) : filteredAppointments.length === 0 ? (
-        <div
-          style={{
-            padding: 56,
-            textAlign: "center",
-            backgroundColor: colors.card,
-            borderRadius: 14,
-            border: `1px solid ${colors.border}`,
-          }}
-        >
-          <div style={{ fontSize: 32, marginBottom: 12 }}>📅</div>
-          <h3 style={{ margin: "0 0 8px", fontSize: 16 }}>No Appointments Found</h3>
-          <p style={{ color: colors.muted, fontSize: 13, margin: "0 0 20px" }}>
-            {activeFilter === "ALL"
-              ? "You haven't scheduled any doctor appointments yet."
-              : `No appointments with status "${activeFilter}".`}
-          </p>
-          {onBookNew && (
-            <button
-              onClick={onBookNew}
-              style={{
-                padding: "10px 20px",
-                borderRadius: 8,
-                border: "none",
-                backgroundColor: colors.primary,
-                color: "#ffffff",
-                fontSize: 13,
-                fontWeight: 700,
-                cursor: "pointer",
-              }}
-            >
-              Find a Doctor & Book
-            </button>
-          )}
-        </div>
-      ) : (
-        <div style={{ display: "grid", gap: 14 }}>
-          {filteredAppointments.map((app) => (
-            <div
-              key={app.id}
-              style={{
-                backgroundColor: colors.card,
-                border: `1px solid ${colors.border}`,
-                borderRadius: 14,
-                padding: "20px 24px",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: 16,
-              }}
-            >
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6 }}>
-                  <strong style={{ fontSize: 16 }}>{app.doctor.name}</strong>
-                  <span style={{ fontSize: 13, color: colors.muted }}>
-                    ({app.doctor.specialization})
-                  </span>
-                  <span
-                    style={{
-                      padding: "4px 10px",
-                      borderRadius: 6,
-                      fontSize: 11,
-                      fontWeight: 700,
-                      backgroundColor:
-                        app.status === "CONFIRMED"
-                          ? colors.mint
-                          : app.status === "PENDING"
-                          ? colors.coralSubtle
-                          : app.status === "COMPLETED"
-                          ? "#e0f2fe"
-                          : colors.cardSubtle,
-                      color:
-                        app.status === "CONFIRMED"
-                          ? colors.mintText
-                          : app.status === "PENDING"
-                          ? colors.coral
-                          : app.status === "COMPLETED"
-                          ? "#0369a1"
-                          : colors.muted,
-                    }}
-                  >
-                    {app.status}
-                  </span>
-                  <span
-                    style={{
-                      fontSize: 11,
-                      padding: "4px 8px",
-                      borderRadius: 6,
-                      backgroundColor: colors.cardSubtle,
-                      color: colors.muted,
-                      fontWeight: 600,
-                    }}
-                  >
-                    {app.visit_type === "HOME" ? "🏠 Home Visit" : "🏥 In-Clinic"}
-                  </span>
-                </div>
-
-                <div style={{ fontSize: 13, color: colors.muted, display: "grid", gap: 3 }}>
-                  <div>
-                    📅 <strong>{app.appointment_date}</strong> &nbsp;|&nbsp; 🕒 {app.start_time} - {app.end_time} &nbsp;|&nbsp; 🏥 {app.organization.name}
-                  </div>
-                  <div>
-                    Reason: <em>{app.reason_for_visit}</em> &nbsp;|&nbsp; Fee: ₹{app.doctor.consultation_fee}
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ display: "flex", gap: 10 }}>
-                <button
-                  onClick={() => setSelectedAppointment(app)}
-                  style={{
-                    padding: "9px 16px",
-                    borderRadius: 8,
-                    border: `1px solid ${colors.border}`,
-                    backgroundColor: colors.cardSubtle,
-                    color: colors.text,
-                    fontSize: 13,
-                    fontWeight: 600,
-                    cursor: "pointer",
-                  }}
-                >
-                  View Details
-                </button>
-
-                {(app.status === "PENDING" || app.status === "CONFIRMED") && (
-                  <button
-                    disabled={cancellingId === app.id}
-                    onClick={() => handleCancelAppointment(app.id)}
-                    style={{
-                      padding: "9px 16px",
-                      borderRadius: 8,
-                      border: `1px solid ${colors.border}`,
-                      backgroundColor: "transparent",
-                      color: colors.coral,
-                      fontSize: 13,
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    {cancellingId === app.id ? "Cancelling..." : "Cancel"}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Detail Modal */}
-      {selectedAppointment && (
-        <AppointmentDetails
-          appointment={selectedAppointment}
-          onClose={() => setSelectedAppointment(null)}
-          onCancel={handleCancelAppointment}
-          cancelling={cancellingId === selectedAppointment.id}
-          colors={colors}
-        />
-      )}
-    </div>
-  );
+    </Dialog>}
+  </div>;
 }

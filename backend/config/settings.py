@@ -13,6 +13,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 from pathlib import Path
 import os
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -20,20 +21,71 @@ load_dotenv(BASE_DIR / ".env")
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise ImproperlyConfigured(f"{name} must be a boolean value.")
+
+
+# Local HTTP remains usable. Production defaults to HTTPS and secure cookies.
+DEBUG = env_bool("DJANGO_DEBUG", True)
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "django-insecure-mediqo-local-development-key-change-in-prod")
+if not DEBUG and (
+    not os.getenv("DJANGO_SECRET_KEY")
+    or SECRET_KEY.startswith("django-insecure-")
+    or len(SECRET_KEY) < 50
+):
+    raise ImproperlyConfigured("Production requires a strong DJANGO_SECRET_KEY from the deployment secret store.")
+
+SECURE_SSL_REDIRECT = env_bool("SECURE_SSL_REDIRECT", not DEBUG)
+SESSION_COOKIE_SECURE = env_bool("SESSION_COOKIE_SECURE", not DEBUG)
+CSRF_COOKIE_SECURE = env_bool("CSRF_COOKIE_SECURE", not DEBUG)
+try:
+    SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "0" if DEBUG else "31536000"))
+except ValueError as exc:
+    raise ImproperlyConfigured("SECURE_HSTS_SECONDS must be an integer.") from exc
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", False)
+SECURE_HSTS_PRELOAD = env_bool("SECURE_HSTS_PRELOAD", False)
+if not DEBUG and (
+    not SECURE_SSL_REDIRECT
+    or not SESSION_COOKIE_SECURE
+    or not CSRF_COOKIE_SECURE
+    or SECURE_HSTS_SECONDS < 1
+):
+    raise ImproperlyConfigured("Production requires HTTPS redirect, secure cookies, and positive HSTS duration.")
+
+# Enable only when a trusted ingress strips client-provided forwarded headers.
+SECURE_PROXY_SSL_HEADER = (
+    ("HTTP_X_FORWARDED_PROTO", "https")
+    if env_bool("DJANGO_TRUST_X_FORWARDED_PROTO", False)
+    else None
+)
 
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_PUBLISHABLE_KEY = os.getenv("SUPABASE_PUBLISHABLE_KEY", "")
 
 SUPABASE_SECRET_KEY = os.getenv("SUPABASE_SECRET_KEY", "")
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = os.getenv("DJANGO_DEBUG") == "True"
-
-
-
-ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+VAULT_CLAMD_SOCKET = os.getenv("VAULT_CLAMD_SOCKET", "")
+_allowed_hosts_raw = os.getenv("ALLOWED_HOSTS", "")
+if not DEBUG and not _allowed_hosts_raw:
+    raise ImproperlyConfigured("Production requires an explicit ALLOWED_HOSTS list.")
+if _allowed_hosts_raw:
+    ALLOWED_HOSTS = [h.strip() for h in _allowed_hosts_raw.split(",") if h.strip()]
+else:
+    ALLOWED_HOSTS = [
+        "localhost",
+        "127.0.0.1",
+        "0.0.0.0",
+        "testserver",
+        ".onrender.com",
+    ]
 
 
 # Application definition
@@ -55,6 +107,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "core.platform_controls.PlatformMaintenanceMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -88,19 +141,29 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_NAME", "postgres"),
-        "USER": os.getenv("DB_USER"),
-        "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": os.getenv("DB_HOST"),
-        "PORT": os.getenv("DB_PORT", "5432"),
-        "OPTIONS": {
-            "sslmode": "require",
-        },
+_database_url = os.getenv("DATABASE_URL")
+if _database_url and not os.getenv("DB_HOST"):
+    import dj_database_url
+    DATABASES = {
+        "default": dj_database_url.config(
+            default=_database_url,
+            conn_max_age=600,
+        )
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.getenv("DB_NAME", "postgres"),
+            "USER": os.getenv("DB_USER"),
+            "PASSWORD": os.getenv("DB_PASSWORD"),
+            "HOST": os.getenv("DB_HOST"),
+            "PORT": os.getenv("DB_PORT", "5432"),
+            "OPTIONS": {
+                "sslmode": "require",
+            },
+        }
+    }
 
 
 
@@ -138,7 +201,17 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = "static/"
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+# Enable WhiteNoise for static files if installed (e.g. Render/Linux)
+try:
+    import whitenoise  # noqa: F401
+    if "whitenoise.middleware.WhiteNoiseMiddleware" not in MIDDLEWARE:
+        MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")
+    STATICFILES_STORAGE = "whitenoise.storage.CompressedManifestStaticFilesStorage"
+except ImportError:
+    pass
 
 
 # Email
@@ -155,10 +228,51 @@ EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
 
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
+PUBLIC_APP_URL = os.getenv("PUBLIC_APP_URL", "http://localhost:5173").rstrip("/")
 
-CORS_ALLOWED_ORIGINS = [
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-]
+# CORS and CSRF Configuration
+_cors_origins_raw = os.getenv("CORS_ALLOWED_ORIGINS", "")
+if not DEBUG and not _cors_origins_raw:
+    raise ImproperlyConfigured("Production requires explicit CORS_ALLOWED_ORIGINS.")
+if _cors_origins_raw:
+    CORS_ALLOWED_ORIGINS = [o.strip() for o in _cors_origins_raw.split(",") if o.strip()]
+else:
+    CORS_ALLOWED_ORIGINS = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
+
+_csrf_origins_raw = os.getenv("CSRF_TRUSTED_ORIGINS", "")
+if not DEBUG and not _csrf_origins_raw:
+    raise ImproperlyConfigured("Production requires explicit CSRF_TRUSTED_ORIGINS.")
+if _csrf_origins_raw:
+    CSRF_TRUSTED_ORIGINS = [o.strip() for o in _csrf_origins_raw.split(",") if o.strip()]
+else:
+    CSRF_TRUSTED_ORIGINS = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+CORS_ALLOW_CREDENTIALS = True
+CORS_EXPOSE_HEADERS = ["Content-Disposition", "X-Vault-Request-ID"]
 
 AUTH_USER_MODEL = "core.User"
+
+# Client and parser diagnostics can contain private object URLs or file fragments.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "private_dependency": {"class": "logging.NullHandler"},
+        "vault_diagnostics": {"class": "logging.StreamHandler"},
+    },
+    "loggers": {
+        **{
+            name: {"handlers": ["private_dependency"], "propagate": False}
+            for name in ("httpx", "httpcore", "pypdf")
+        },
+        "core.vault_upload": {"handlers": ["vault_diagnostics"], "level": "INFO", "propagate": False},
+    },
+}

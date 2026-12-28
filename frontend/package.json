@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node scripts/sprint5-browser-check.mjs && node scripts/workspace-ui-check.mjs",
     "lint": "oxlint",
     "preview": "vite preview"
   },
@@ -21,7 +23,10 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "axe-core": "https://registry.npmjs.org/axe-core/-/axe-core-4.11.2.tgz",
     "oxlint": "^1.89.0",
+    "playwright": "https://registry.npmjs.org/playwright/-/playwright-1.58.2.tgz",
+    "playwright-core": "https://registry.npmjs.org/playwright-core/-/playwright-core-1.58.2.tgz",
     "typescript": "~7.0.2",
     "vite": "^8.3.5"
   }

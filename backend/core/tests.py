@@ -18,6 +18,7 @@ from core.models import (
     Prescription,
     CareTask,
 )
+from core.platform_models import PlatformGrant, PlatformPermission
 
 
 class DoctorDashboardApiTests(TestCase):
@@ -696,6 +697,7 @@ class HealthcareCoreUpgradeTests(TestCase):
             is_staff=True,
             supabase_uid="00000000-0000-0000-0000-000000000000",
         )
+        PlatformGrant.objects.create(user=self.superadmin_user, permission=PlatformPermission.OWNER)
 
         # Organization
         self.organization = Organization.objects.create(
@@ -737,17 +739,39 @@ class HealthcareCoreUpgradeTests(TestCase):
         self.patient_auth = {"HTTP_AUTHORIZATION": "Bearer mock-patient"}
         self.admin_auth = {"HTTP_AUTHORIZATION": "Bearer mock-admin"}
 
+    def create_confirmed_encounter(self):
+        return Appointment.objects.create(
+            patient=self.patient_user,
+            doctor=self.doctor_profile,
+            organization=self.organization,
+            appointment_date=timezone.localdate(),
+            start_time=datetime.time(10),
+            end_time=datetime.time(10, 30),
+            visit_type=Appointment.VisitType.HOSPITAL,
+            patient_name=self.patient_user.get_full_name(),
+            patient_age=30,
+            patient_gender="Male",
+            patient_phone=self.patient_user.phone_number,
+            reason_for_visit="Synthetic follow-up",
+            status=Appointment.Status.CONFIRMED,
+        )
+
+    def create_assigned_task(self, description):
+        self.nurse_profile.is_verified = True
+        self.nurse_profile.save(update_fields=["is_verified"])
+        return CareTask.objects.create(
+            appointment=self.create_confirmed_encounter(),
+            organization=self.organization,
+            assigned_nurse=self.nurse_profile,
+            task_description=description,
+        )
+
     @patch("core.views.get_supabase_user")
     def test_nurse_overview_and_assignments(self, mock_get_user):
         mock_get_user.return_value = self.mock_nurse
 
         # Create CareTask
-        task = CareTask.objects.create(
-            organization=self.organization,
-            patient_name="Charlie Brown",
-            task_description="Initial Post-Op Vitals Check",
-            status=CareTask.Status.PENDING,
-        )
+        self.create_assigned_task("Initial Post-Op Vitals Check")
 
         # Overview
         res = self.client.get("/api/nurse/overview/", **self.nurse_auth)
@@ -765,12 +789,7 @@ class HealthcareCoreUpgradeTests(TestCase):
     def test_nurse_task_update_and_vitals(self, mock_get_user):
         mock_get_user.return_value = self.mock_nurse
 
-        task = CareTask.objects.create(
-            organization=self.organization,
-            patient_name="Charlie Brown",
-            task_description="Triage Vital Check",
-            status=CareTask.Status.PENDING,
-        )
+        task = self.create_assigned_task("Triage Vital Check")
 
         update_payload = {
             "status": "COMPLETED",
@@ -805,7 +824,8 @@ class HealthcareCoreUpgradeTests(TestCase):
 
     @patch("core.views.get_supabase_user")
     def test_prescription_lifecycle(self, mock_get_user):
-        # 1. Doctor creates prescription
+        # 1. Doctor creates a prescription for an authorized encounter.
+        self.create_confirmed_encounter()
         mock_get_user.return_value = self.mock_doc
 
         rx_payload = {
@@ -851,3 +871,15 @@ class HealthcareCoreUpgradeTests(TestCase):
         self.assertEqual(res_nurse_v.status_code, status.HTTP_200_OK)
         self.nurse_profile.refresh_from_db()
         self.assertTrue(self.nurse_profile.is_verified)
+
+
+def load_tests(loader, standard_tests, pattern):
+    """Include the existing suites whose filenames predate standard discovery."""
+    standard_tests.addTests(loader.loadTestsFromNames([
+        "core.security_tests",
+        "core.tenant_tests",
+        "core.clinical_tests",
+        "core.publishing_tests",
+        "core.vault_tests",
+    ]))
+    return standard_tests

@@ -1,0 +1,19 @@
+# Scheduled worker operations
+
+The Django management command `run_scheduled_jobs` is the scheduler entry point. Run it once per minute from a managed cron service after the schema is migrated and the backend environment is configured. It selects patient reminders and Home Care processing by default. Storage reconciliation and Vault scans require the explicit `--include-storage` switch. Vault scans also require a configured local ClamAV socket.
+
+Each worker has a PostgreSQL transaction-scoped advisory lock. The worker state records start, last successful run, last failed run, and a short failure class. A worker run does not record raw exception text, medical content, storage paths or credentials. A missed run is picked up by each underlying bounded and idempotent processing command when the next run starts. A failed run exits with an error so the scheduler can report it. Review status with `python manage.py run_scheduled_jobs --status`.
+
+For a continuously supervised process, `python manage.py run_scheduled_jobs --watch` checks work at 15-second intervals and keeps failure status in PostgreSQL. A single run may take longer than the polling interval. Advisory locks prevent another process from running the same job concurrently. The scheduler must restart a stopped process, alert when job state is stale, and preserve logs that contain only command name and sanitized failure type. Do not start a second independent worker loop without checking the current process and PostgreSQL status.
+
+## Production scheduling gate
+
+The application does not install or host a scheduler. Before enabling a production schedule, deploy the schema, verify PostgreSQL transaction-scoped advisory locks on the deployed connection pool, and choose one scheduler model: a managed once-per-minute invocation, or one supervised `--watch` process. Do not operate both models at once. The scheduler identity needs only the database permissions required by the configured jobs and the private Storage credentials used by reconciliation.
+
+Alert on a nonzero command exit, any `failed` or `database_error` result, and a job whose status has passed three configured intervals without a fresh run. Use the permission-scoped System Health view or `--status` for review. A recent `running` state is not proof of completion. Restore service by correcting the dependency and allowing the next bounded, idempotent run to pick up due work; do not delete state rows or manually replay storage operations. Keep `--include-storage` disabled until the private Storage environment is isolated and verified. Keep scanning disabled until the local ClamAV service, socket permissions, health checks and fail-closed behavior have been verified in that same environment.
+
+The repository tests cover sanitized failure recording, due-time gating and PostgreSQL lock exclusion/release. They do not establish that a hosted scheduler, private Storage credentials or ClamAV service is deployed or healthy.
+
+Configure worker environment from the backend's production secrets and normal PostgreSQL settings. Keep the worker in the same network boundary as the database and private Supabase Storage. Add `VAULT_CLAMD_SOCKET` only when a local scanner service has been deployed and tested. No application-managed hosted scheduler or scanner service is created by this repository change.
+
+After an interruption, check `--status`, confirm that PostgreSQL is reachable, correct the reported dependency, then let the next bounded run resume from due rows. Do not reset operation journals or scan state by hand. For persistent Storage reconciliation failures, use `python manage.py reconcile_vault_storage --limit 5` only after confirming the target project through the configured isolated environment. Verify cleanup and retries using synthetic data before production scheduling.

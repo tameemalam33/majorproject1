@@ -3,6 +3,7 @@ import type { ChangeEvent, CSSProperties } from "react";
 import Cropper from "react-easy-crop";
 import type { Area } from "react-easy-crop";
 import { supabase } from "../../lib/supabase";
+import { API_URL } from "../../lib/api";
 import { logoutUser, resetPassword } from "../../lib/auth";
 type Theme = "light" | "dark";
 
@@ -27,7 +28,7 @@ type Section =
   | "prescriptions"
   | "security";
 
-const API_URL = "http://127.0.0.1:8000/api";
+
 
 async function getCroppedImage(
   imageSrc: string,
