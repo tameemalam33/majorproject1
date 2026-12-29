@@ -26,7 +26,7 @@ export const workspaces = {
   RECEPTIONIST: {
     segment: "receptionist", label: "Reception workspace", sections: {
       overview: "Overview", appointments: "Appointments", "check-in": "Patient check-in", "home-care": "Home Care",
-      "staff-roster": "Staff availability", announcements: "Announcements", settings: "Settings",
+      "staff-roster": "Staff availability", announcements: "Announcements", notifications: "Notifications", settings: "Settings",
     },
   },
   ORGANIZATION_ADMIN: {
@@ -35,7 +35,7 @@ export const workspaces = {
       "staff-invitations": "Staff invitations",
       "home-care": "Home Care dispatch", "home-care-configuration": "Home Care catalogue", "home-care-analytics": "Home Care analytics",
       appointments: "Appointments", availability: "Availability", "staff-roster": "Staff roster",
-      announcements: "Announcements", analytics: "Operational analytics", complaints: "Complaints",
+      announcements: "Announcements", notifications: "Notifications", analytics: "Operational analytics", complaints: "Complaints",
       profile: "Hospital profile", stories: "Healthcare stories", settings: "Settings",
     },
   },

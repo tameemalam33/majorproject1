@@ -7,6 +7,7 @@ import { ClinicalEmpty, ClinicalHeader, ClinicalLink, ClinicalResult, FactGrid, 
 import { safeImageUrl } from "../public/data";
 import { AdminStatus, OrganizationToast } from "./OrganizationUI";
 import { organizationEndpoint } from "./organizationData";
+import { useUnsavedChanges } from "../../lib/useUnsavedChanges";
 
 type Profile = {
   id: number; name: string; organization_type: string; registration_number: string; verification_status: string;
@@ -74,6 +75,7 @@ function HospitalProfileForm({ profile, endpoint }: { profile: Profile; endpoint
   ] as const;
   const complete = checklist.filter(([, , value]) => Boolean(String(value ?? "").trim())).length;
   const draftChanged = JSON.stringify(draftProfile) !== JSON.stringify(saved);
+  useUnsavedChanges(draftChanged, "Your public profile edits have not been saved. Leave this page?");
 
   function updateDraft(form: HTMLFormElement) {
     const formValues = Object.fromEntries(Array.from(new FormData(form), ([key, value]) => [key, String(value)]));

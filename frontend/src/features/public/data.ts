@@ -21,19 +21,24 @@ export interface Doctor {
   experience_years: number;
   consultation_fee: string;
   bio: string;
+  is_license_verified?: boolean;
   organizations: PublicOrganization[];
   profile_picture_url?: string;
   rating_average?: number | null;
   rating_count?: number;
   rating_score?: number | null;
+  distance_km?: number | null;
+  next_available?: { scheduled_start: string; scheduled_end: string; timezone: string; organization_id: number; organization_name: string } | null;
 }
 
 export interface Hospital extends PublicOrganization {
+  verification_status?: string;
   address: string;
   departments: string[];
   doctor_count: number;
   latitude?: string | null;
   longitude?: string | null;
+  distance_km?: number | null;
 }
 
 export interface Story {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import LandingPage, { type Doctor } from "../LandingPage";
 import { Button, LoadingState, StatusPanel } from "../components/ui";
 import { API_URL } from "../lib/api";
@@ -64,9 +64,30 @@ function BookingRoute({ doctorId, initialDoctor }: {
     onBookingSuccess={() => navigate(workspacePath("PATIENT", "appointments"), true)} />;
 }
 
+function NetworkStatus() {
+  const [online, setOnline] = useState(() => navigator.onLine);
+  const [restored, setRestored] = useState(false);
+  useEffect(() => {
+    let timer = 0;
+    const offline = () => { window.clearTimeout(timer); setOnline(false); setRestored(false); };
+    const onlineAgain = () => {
+      setOnline(true); setRestored(true); timer = window.setTimeout(() => setRestored(false), 5000);
+    };
+    window.addEventListener("offline", offline);
+    window.addEventListener("online", onlineAgain);
+    return () => { window.clearTimeout(timer); window.removeEventListener("offline", offline); window.removeEventListener("online", onlineAgain); };
+  }, []);
+  if (online && !restored) return null;
+  return <div className={online ? "network-status restored" : "network-status offline"} role="status" aria-live="polite">
+    {online ? "Connection restored. Retry any action that did not finish." : "You are offline. Changes are not being sent; reconnect and retry."}
+  </div>;
+}
+
 export default function App() {
   const route = useRoute();
   const account = useAccount(route.page !== "staff-invitation");
+  const signOutForExpiry = useRef(account.signOut);
+  useEffect(() => { signOutForExpiry.current = account.signOut; }, [account.signOut]);
   const [selectedDoctor, setSelectedDoctor] = useState<Doctor>();
   const [passwordUpdated, setPasswordUpdated] = useState(false);
   const [theme, setTheme] = useState<Theme>(() => {
@@ -81,6 +102,7 @@ export default function App() {
   const workspaceRouteRole = isWorkspaceRoute ? route.role : undefined;
   const workspaceRouteOrganizationId = isWorkspaceRoute ? route.organizationId : undefined;
   const authMode = new URLSearchParams(window.location.search).get("mode");
+  const sessionExpired = new URLSearchParams(window.location.search).get("reason") === "session-expired";
   const shouldOpenWorkspace = profile && route.page === "sign-in" && authMode !== "reset" && !account.recoveryRequired;
   const defaultPath = profile ? workspacePath(profile.role) : "/";
   const workspaceReturnKey = account.subject ? `mediqo-last-workspace:${account.subject}` : "";
@@ -103,6 +125,16 @@ export default function App() {
   useEffect(() => {
     if (route.page === "workspace" || route.page === "book") void loadWorkspace().catch(() => {});
   }, [route.page]);
+
+  useEffect(() => {
+    const expired = () => {
+      void signOutForExpiry.current().then(ok => {
+        if (ok) navigate("/sign-in?reason=session-expired", true, true);
+      });
+    };
+    window.addEventListener("mediqo:session-expired", expired);
+    return () => window.removeEventListener("mediqo:session-expired", expired);
+  }, []);
 
   useEffect(() => {
     if (account.recovering) {
@@ -147,9 +179,10 @@ export default function App() {
     navigate("/book/" + (typeof doctor === "number" ? doctor : doctor.id));
   }
 
-  const gate = (content: React.ReactNode) => <main className="workspace-gate" data-theme={theme}>{content}</main>;
+  const gate = (content: React.ReactNode) => <main className="workspace-gate" data-theme={theme}><NetworkStatus />{content}</main>;
   const auth = () => (
     <Suspense fallback={gate(<LoadingState label="Loading sign-in…" />)}>
+      <><NetworkStatus />{sessionExpired && <div className="network-status restored" role="status">Your session expired. Sign in again to continue.</div>}
       <AuthPage theme={theme} recovering={account.recovering} recoveryRequired={account.recoveryRequired}
         passwordUpdated={passwordUpdated} onCancelRecovery={() => {
           void account.signOut().then(ok => { if (ok) navigate("/sign-in?mode=recover", true); });
@@ -158,7 +191,7 @@ export default function App() {
           setPasswordUpdated(true);
           navigate("/sign-in", true);
         }
-      }} />
+      }} /></>
     </Suspense>
   );
   if (account.logout === "pending") return gate(<LoadingState label="Signing out securely…" />);
@@ -175,6 +208,7 @@ export default function App() {
     return <PublicLayout theme={theme} role={profile?.role} profileName={profile?.full_name || profile?.email}
       workspaceHref={profile ? workspaceHref : undefined} onLogout={profile ? () => void handleLogout() : undefined}
       onToggleTheme={toggleTheme}>
+      <NetworkStatus />
       <Suspense fallback={<div className="public-container public-section"><PublicLoading label="Loading page…" /></div>}>
         {route.page === "home" ? <LandingPage role={profile?.role} onBookDoctor={bookDoctor} />
           : route.page === "home-care" ? <HomeCareCatalogue onRequest={serviceId => navigate(workspacePath("PATIENT", "home-care") + "?service=" + serviceId)} />
@@ -258,11 +292,11 @@ export default function App() {
     content = <SuperAdminDashboard {...common} section={section} name={name} email={profile.email} accountId={profile.id} />;
   }
 
-  return <Suspense fallback={gate(<LoadingState />)}>
+  return <><NetworkStatus /><Suspense fallback={gate(<LoadingState />)}>
     <Workspace key={account.subject + ":" + role} {...common} role={role} section={section} name={name}
       platformPermissions={profile.platform_permissions} organizationId={organization?.id} organizationControl={organizationControl}
       detailKey={route.page === "workspace" ? route.profileId : route.page === "book" ? route.doctorId : undefined}>
       <Suspense fallback={<LoadingState />}>{content}</Suspense>
     </Workspace>
-  </Suspense>;
+  </Suspense></>;
 }

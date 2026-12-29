@@ -2,6 +2,8 @@ import { deepStrictEqual, equal, rejects } from "node:assert/strict";
 import { test } from "node:test";
 import { accessibleWorkspaceSections, isRole, readRoute, resolveWorkspaceReturnPath, workspaces, workspacePath } from "../src/app/routes.ts";
 import { requireAccessToken, setSessionSnapshot } from "../src/lib/session.ts";
+import { emitSessionExpired } from "../src/lib/authSessionSignals.mjs";
+import { notificationSection } from "../src/features/clinical/notificationDestination.mjs";
 
 test("each implemented workspace section survives a refresh", () => {
   for (const [role, workspace] of Object.entries(workspaces)) {
@@ -80,4 +82,22 @@ test("protected requests lose the previous token on account changes and logout",
   equal(await requireAccessToken(), "synthetic-user-two");
   setSessionSnapshot(null);
   await rejects(requireAccessToken(), /session has expired/);
+});
+
+test("an API 401 dispatches the global session-expired signal", () => {
+  let expired = false;
+  const target = { dispatchEvent: event => { expired = event.type === "mediqo:session-expired"; return true; } };
+  equal(emitSessionExpired(403, target), false);
+  equal(expired, false);
+  equal(emitSessionExpired(401, target), true);
+  equal(expired, true);
+});
+
+test("notification quick actions open authorized resource lists without stale subject IDs", () => {
+  equal(notificationSection("APPOINTMENT_CONFIRMED", "PATIENT"), "appointments");
+  equal(notificationSection("HOME_CARE_UPDATE", "PATIENT"), "home-care");
+  equal(notificationSection("QUEUE_CHANGED", "DOCTOR"), "queue");
+  equal(notificationSection("TASK_ASSIGNED", "ORGANIZATION_ADMIN"), "staff");
+  equal(notificationSection("HOME_CARE_PLAN", "RECEPTIONIST"), "home-care");
+  equal(notificationSection("COMPLAINT_UPDATED", "SUPER_ADMIN"), null);
 });

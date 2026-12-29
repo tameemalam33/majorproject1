@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FileText, Plus } from "lucide-react";
 import { Button, Dialog } from "../../components/ui";
 import { protectedRequest, useProtectedResource } from "../../lib/protectedResource";
@@ -8,9 +8,10 @@ import { displayDate } from "../patient/patientData";
 import { safeImageUrl } from "../public/data";
 import { AdminStatus, ConfirmAction, OrganizationToast } from "./OrganizationUI";
 import { organizationEndpoint } from "./organizationData";
+import { useUnsavedChanges } from "../../lib/useUnsavedChanges";
 
 type Story = {
-  id: number; title: string; description: string; category: string; cover_image_url: string;
+  id: number; organization: number; title: string; description: string; category: string; cover_image_url: string;
   status: "DRAFT" | "PENDING_REVIEW" | "PUBLISHED" | "REJECTED" | "ARCHIVED";
   author_name: string; patient_consent_confirmed: boolean; published_at: string | null;
   updated_at: string; expires_at: string | null; moderation_notes: string; moderated_by: number | null;
@@ -37,48 +38,133 @@ const categoryName = (value: string) => categories.find(([key]) => key === value
 const canSubmit = (story: Story) => story.status === "DRAFT" || story.status === "REJECTED"
   || story.status === "PUBLISHED" && story.moderated_by == null;
 
-function StoryEditor({ story, busy, error, onCancel, onSave }: {
-  story?: Story; busy: boolean; error: string; onCancel: () => void; onSave: (fields: Record<string, unknown>) => void;
+type StoryDraft = Pick<Story, "title" | "description" | "cover_image_url" | "category" | "patient_consent_confirmed">;
+function StoryEditor({ story, endpoint, onCancel, onSave, onSaved }: {
+  story?: Story; onCancel: () => void; onSave: (fields: StoryDraft, current?: Story) => Promise<Story>;
+  endpoint: string; onSaved: (story: Story) => void;
 }) {
-  const [category, setCategory] = useState(story?.category ?? categories[0][0]);
-  const consentRequired = category === consentCategory;
+  const [draft, setDraft] = useState<StoryDraft>(() => ({
+    title: story?.title ?? "", description: story?.description ?? "", cover_image_url: story?.cover_image_url ?? "",
+    category: story?.category ?? categories[0][0], patient_consent_confirmed: story?.patient_consent_confirmed ?? false,
+  }));
+  const [status, setStatus] = useState<"saved" | "editing" | "saving" | "error" | "conflict">("saved");
+  const [error, setError] = useState("");
+  const [hasPendingEdits, setHasPendingEdits] = useState(false);
+  const savedRef = useRef(story);
+  const onSaveRef = useRef(onSave);
+  const onSavedRef = useRef(onSaved);
+  useEffect(() => { onSaveRef.current = onSave; onSavedRef.current = onSaved; }, [onSave, onSaved]);
+  const persistRef = useRef<(fields?: StoryDraft) => Promise<void>>(async () => {});
+  const draftRef = useRef(draft);
+  const dirtyRef = useRef(false);
+  const writingRef = useRef(false);
+  const conflictRef = useRef(false);
+  const timer = useRef<number | undefined>(undefined);
+  const dirty = hasPendingEdits;
+  useUnsavedChanges(dirty, "Your story draft has changes that are not saved. Leave this editor?");
 
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    onSave({
-      title: String(form.get("title")).trim(), description: String(form.get("description")).trim(),
-      cover_image_url: String(form.get("cover_image_url")).trim(), category,
-      ...(consentRequired ? { patient_consent_confirmed: form.get("consent") === "on" } : {}),
-    });
+  async function persist(fields: StoryDraft = draftRef.current) {
+    if (writingRef.current || conflictRef.current) return;
+    if (!fields.title.trim() || !fields.description.trim() ||
+      (fields.category === consentCategory && !fields.patient_consent_confirmed)) return;
+    writingRef.current = true; setStatus("saving"); setError("");
+    const snapshot = { ...fields };
+    try {
+      const latest = await onSaveRef.current(snapshot, savedRef.current);
+      savedRef.current = latest;
+      onSavedRef.current(latest);
+      if (JSON.stringify(draftRef.current) === JSON.stringify(snapshot)) {
+        dirtyRef.current = false; setHasPendingEdits(false); setStatus("saved");
+      } else {
+        dirtyRef.current = true; setStatus("editing");
+      }
+    } catch (failure) {
+      const statusCode = typeof failure === "object" && failure !== null && "status" in failure
+        ? Number((failure as { status: unknown }).status) : 0;
+      setError(failure instanceof Error ? failure.message : "Draft could not be saved.");
+      conflictRef.current = statusCode === 409;
+      setStatus(statusCode === 409 ? "conflict" : "error");
+      dirtyRef.current = true;
+    } finally {
+      writingRef.current = false;
+      if (JSON.stringify(draftRef.current) !== JSON.stringify(snapshot) && !conflictRef.current) {
+        timer.current = window.setTimeout(() => void persist(draftRef.current), 800);
+      }
+    }
   }
 
-  return <Dialog title={story ? "Edit story" : "New story"} onDismiss={onCancel} busy={busy}>
-    <form className="organization-dialog-form clinical-dialog-content" onSubmit={submit}>
+  useEffect(() => { persistRef.current = persist; });
+
+  useEffect(() => {
+    if (!dirtyRef.current || status === "conflict" || status === "error") return;
+    window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => void persistRef.current(draftRef.current), 900);
+    return () => window.clearTimeout(timer.current);
+  }, [draft, status]);
+
+  function change<K extends keyof StoryDraft>(key: K, value: StoryDraft[K]) {
+    const next = { ...draftRef.current, [key]: value };
+    const conflicted = conflictRef.current;
+    draftRef.current = next; dirtyRef.current = true; setHasPendingEdits(true); setDraft(next);
+    if (!conflicted) { setStatus("editing"); setError(""); }
+  }
+
+  async function reloadVersion() {
+    if (!savedRef.current) return;
+    try {
+      const current = await protectedRequest<{ story: Story }>(endpoint + savedRef.current.id + "/");
+      savedRef.current = current.story;
+      const next = { title: current.story.title, description: current.story.description,
+        cover_image_url: current.story.cover_image_url, category: current.story.category,
+        patient_consent_confirmed: current.story.patient_consent_confirmed };
+      draftRef.current = next; setDraft(next); onSaved(current.story); dirtyRef.current = false; setHasPendingEdits(false); conflictRef.current = false; setStatus("saved"); setError("");
+    } catch (failure) { setError(failure instanceof Error ? failure.message : "The latest draft could not be loaded."); }
+  }
+
+  function close() {
+    if (dirtyRef.current && !window.confirm("Discard unsaved story changes?")) return;
+    onCancel();
+  }
+  const consentRequired = draft.category === consentCategory;
+  const cover = draft.cover_image_url && safeImageUrl(draft.cover_image_url);
+  return <Dialog title={story ? "Edit story" : "New story"} onDismiss={close}>
+    <div className="organization-dialog-form clinical-dialog-content story-editor-layout">
       <p>{story && (story.status === "PUBLISHED" || story.status === "PENDING_REVIEW")
-        ? "Saving changes returns this story to draft. Submit it for a new review before it can appear publicly again."
-        : "Save your story as a draft before submitting it for moderation."}</p>
-      <fieldset className="clinical-field-grid" disabled={busy}>
-        <label className="clinical-wide">Title<input className="ds-control" name="title" maxLength={255} defaultValue={story?.title} required /></label>
-        <label>Category<select className="ds-control" value={category} disabled={busy || story?.category === consentCategory}
-          onChange={event => setCategory(event.target.value)}>
+        ? "Saving edits creates a new draft version. Submit it for moderation before it appears publicly again."
+        : "Draft changes save automatically after a short pause. Public visitors see only approved published versions."}</p>
+      <form className="clinical-field-grid" onSubmit={event => { event.preventDefault(); void persist(); }}>
+        <label className="clinical-wide">Title<input className="ds-control" name="title" maxLength={255} value={draft.title}
+          onChange={event => change("title", event.target.value)} required /></label>
+        <label>Category<select className="ds-control" value={draft.category} disabled={story?.category === consentCategory}
+          onChange={event => change("category", event.target.value)}>
           {categories.map(([key, label]) => <option value={key} key={key}>{label}</option>)}
         </select></label>
-        <label>Cover image URL<input className="ds-control" name="cover_image_url" type="url" maxLength={1000} defaultValue={story?.cover_image_url} /></label>
-        <label className="clinical-wide">Story content<textarea name="description" rows={8} className="ds-control" defaultValue={story?.description} required /></label>
+        <label>Cover image URL<input className="ds-control" name="cover_image_url" type="url" maxLength={1000} value={draft.cover_image_url}
+          onChange={event => change("cover_image_url", event.target.value)} /></label>
+        <label className="clinical-wide">Story content<textarea name="description" rows={8} className="ds-control" value={draft.description}
+          onChange={event => change("description", event.target.value)} required /></label>
         {consentRequired && <label className="clinical-wide organization-check">
-          <input type="checkbox" name="consent" required />
+          <input type="checkbox" name="consent" checked={draft.patient_consent_confirmed}
+            onChange={event => change("patient_consent_confirmed", event.target.checked)} />
           <span>I have documented informed patient consent for this version and have protected personal health identifiers.</span>
         </label>}
-      </fieldset>
-      <Feedback error={error} />
-      <div className="ds-dialog-actions"><Button variant="outline" disabled={busy} onClick={onCancel}>Cancel</Button>
-        <Button type="submit" busy={busy}>{story ? "Save changes" : "Save draft"}</Button></div>
-    </form>
+        <div className="clinical-wide story-preview"><strong>Live draft preview</strong>
+          <article className="ds-card story-preview-card">{cover && <img src={cover} alt="" referrerPolicy="no-referrer" />}
+            <p className="public-card-category">{draft.category.replaceAll("_", " ")}</p>
+            <h3>{draft.title || "Story title"}</h3><p>{draft.description || "Your story preview appears here as you write."}</p>
+          </article>
+        </div>
+      </form>
+      <Feedback error={error} message={status === "saved" ? "Draft saved." : status === "saving" ? "Saving draft…" : status === "editing" ? "Unsaved changes" : undefined} />
+      {status === "conflict" && <div className="ds-dialog-actions"><Button variant="outline" onClick={() => void reloadVersion()}>Load latest version</Button></div>}
+      <div className="ds-dialog-actions"><Button variant="outline" onClick={close}>Close</Button>
+        <Button onClick={() => void persist()} busy={status === "saving"}>{status === "saved" ? "Save draft" : "Save now"}</Button></div>
+    </div>
   </Dialog>;
 }
 
 export default function StoryManagement({ organizationId }: { organizationId: number }) {
+  const [renderedAt] = useState(() => Date.now());
   const endpoint = organizationEndpoint(organizationId, "stories/");
   const resource = useProtectedResource<{ stories: Story[] }>(endpoint);
   const [query, setQuery] = useState("");
@@ -103,18 +189,14 @@ export default function StoryManagement({ organizationId }: { organizationId: nu
     setEditor(undefined); setConfirming(undefined); setMessage(text);
   }
 
-  function save(data: Record<string, unknown>) {
-    setMessage("");
+  async function save(data: StoryDraft, current?: Story): Promise<Story> {
     const cover = data.cover_image_url;
-    if (typeof cover === "string" && cover && !safeImageUrl(cover)) {
-      action.setError("Use a public HTTPS image URL.");
-      return;
-    }
-    const current = editor === "new" ? undefined : editor;
-    const body = { ...data, ...(current ? { expected_version: current.updated_at } : {}) };
-    void action.run(signal => protectedRequest<{ story: Story; message: string }>(current ? endpoint + current.id + "/" : endpoint, {
-      method: current ? "PATCH" : "POST", signal, body: JSON.stringify(body),
-    }), result => confirmed(result.story, result.message));
+    if (cover && !safeImageUrl(cover)) throw new Error("Use a public HTTPS image URL.");
+    const body = { ...data, status: "DRAFT", ...(current ? { expected_version: current.updated_at } : {}) };
+    const result = await protectedRequest<{ story: Story; message: string }>(current ? endpoint + current.id + "/" : endpoint, {
+      method: current ? "PATCH" : "POST", body: JSON.stringify(body),
+    });
+    return result.story;
   }
 
   function perform() {
@@ -157,8 +239,8 @@ export default function StoryManagement({ organizationId }: { organizationId: nu
         {visible.length ? <ul className="clinical-list clinical-cards">{visible.map(story => {
           const archived = story.status === "ARCHIVED";
           const publiclyVisible = story.status === "PUBLISHED" && story.moderated_by != null
-            && !!story.published_at && new Date(story.published_at).getTime() <= Date.now()
-            && (!story.expires_at || new Date(story.expires_at).getTime() > Date.now())
+            && !!story.published_at && new Date(story.published_at).getTime() <= renderedAt
+            && (!story.expires_at || new Date(story.expires_at).getTime() > renderedAt)
             && (story.category !== consentCategory || story.patient_consent_confirmed);
           return <li className="ds-card clinical-item" key={story.id}>
             <div className="clinical-titlebar">
@@ -195,7 +277,8 @@ export default function StoryManagement({ organizationId }: { organizationId: nu
         <div className="ds-dialog-actions"><Button variant="outline" onClick={() => setReading(undefined)}>Close</Button></div>
       </div>
     </Dialog>}
-    {editor && <StoryEditor story={editor === "new" ? undefined : editor} onSave={save} onCancel={() => setEditor(undefined)} busy={action.busy} error={action.error} />}
+    {editor && <StoryEditor endpoint={endpoint} story={editor === "new" ? undefined : editor} onSave={save}
+      onSaved={story => setPatched(previous => ({ ...previous, [story.id]: story }))} onCancel={() => setEditor(undefined)} />}
     {confirming && config && <ConfirmAction title={config.title} label={config.label} busy={action.busy} error={action.error}
       destructive={config.destructive} onCancel={() => setConfirming(undefined)} onConfirm={perform}>{config.message}</ConfirmAction>}
     <OrganizationToast message={message} onDismiss={() => setMessage("")} />

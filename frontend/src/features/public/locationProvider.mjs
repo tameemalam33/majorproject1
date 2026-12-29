@@ -14,7 +14,9 @@ export async function requestAddressSuggestions(query, apiKey, fetcher = fetch, 
     const label = typeof properties?.formatted === "string" ? properties.formatted.trim() : "";
     if (!label || !Array.isArray(coordinates) || !coordinates.every(Number.isFinite)) return [];
     return [{
-      label, city: String(properties.city ?? properties.town ?? properties.village ?? properties.suburb ?? "").trim(),
+      label, locality: String(properties.suburb ?? properties.neighbourhood ?? properties.quarter
+        ?? properties.village ?? properties.town ?? properties.city ?? "").trim(),
+      city: String(properties.city ?? properties.town ?? properties.village ?? "").trim(),
       state: String(properties.state ?? "").trim(), postalCode: String(properties.postcode ?? "").trim(),
       longitude: coordinates[0], latitude: coordinates[1],
     }];

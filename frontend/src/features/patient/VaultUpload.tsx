@@ -18,7 +18,7 @@ class UploadFailure extends Error {
 }
 
 function sendFile(form: FormData, signal: AbortSignal, onProgress: (value: number) => void) {
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     const token = sessionSnapshot();
     if (!token || signal.aborted) {
       reject(new Error("Your session has expired. Sign in again."));
@@ -35,7 +35,9 @@ function sendFile(form: FormData, signal: AbortSignal, onProgress: (value: numbe
     };
     request.onload = () => {
       if (sessionSnapshot() !== token) reject(new Error("Your session changed. Sign in again."));
-      else if ((request.status === 200 || request.status === 201) && request.response?.document?.id) resolve();
+      else if ((request.status === 200 || request.status === 201) && request.response?.document?.id) {
+        resolve(typeof request.response.document.scan_status === "string" ? request.response.document.scan_status : "PENDING");
+      }
       else {
         const reference = request.getResponseHeader("X-Vault-Request-ID") ?? "";
         const message = responseError(request.response, "The upload could not be confirmed.");
@@ -56,7 +58,7 @@ function sendFile(form: FormData, signal: AbortSignal, onProgress: (value: numbe
 }
 
 export default function VaultUpload({ initialFile, onDismiss, onComplete }: {
-  initialFile?: File; onDismiss: (refresh: boolean) => void; onComplete: () => void;
+  initialFile?: File; onDismiss: (refresh: boolean) => void; onComplete: (scanStatus: string) => void;
 }) {
   const [file, setFile] = useState(initialFile);
   const [error, setError] = useState(initialFile ? validateUpload(initialFile) : "");
@@ -93,8 +95,8 @@ export default function VaultUpload({ initialFile, onDismiss, onComplete }: {
     inFlight.current = true;
     setAttempted(true);
     try {
-      await sendFile(attempt.current, signal, setTransfer);
-      if (!signal.aborted) onComplete();
+      const scanStatus = await sendFile(attempt.current, signal, setTransfer);
+      if (!signal.aborted) onComplete(scanStatus);
     } catch (failure) {
       if (!signal.aborted) {
         const message = failure instanceof Error ? failure.message : "The upload could not be confirmed.";
@@ -141,7 +143,7 @@ export default function VaultUpload({ initialFile, onDismiss, onComplete }: {
       <label>Description (optional)<textarea className="ds-control" name="description" rows={2} disabled={fieldsDisabled} /></label>
       {busy && <div className="patient-upload-progress">
         <label>File transfer<progress max={100} value={transfer ?? undefined} /></label>
-        <p role="status">{transfer === 100 ? "File transferred. Waiting for secure processing…" : "Uploading your file…"}</p>
+        <p role="status">{transfer === 100 ? "Transfer complete. Waiting for Mediqo to confirm receipt and start the security scan…" : "Uploading your file…"}</p>
       </div>}
       {error && <p className="ds-dialog-error vault-upload-error" role="alert">{error}</p>}
       <div className="ds-dialog-actions">

@@ -84,6 +84,12 @@ class Organization(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    class Meta:
+        indexes = [
+            models.Index(fields=["verification_status", "city"], name="org_public_city_idx"),
+            models.Index(fields=["verification_status", "latitude", "longitude"], name="org_public_geo_idx"),
+        ]
+
     def __str__(self):
         return self.name
 
@@ -181,6 +187,7 @@ class OrganizationMembership(models.Model):
                 name="unique_organization_membership",
             )
         ]
+        indexes = [models.Index(fields=["user", "role", "is_active"], name="membership_public_idx")]
 
     def __str__(self):
         return f"{self.user} - {self.organization}"
@@ -416,6 +423,7 @@ class Appointment(models.Model):
         indexes = [
             models.Index(fields=["patient", "scheduled_start"], name="appointment_patient_instant"),
             models.Index(fields=["patient", "appointment_date"], name="appointment_patient_date"),
+            models.Index(fields=["doctor", "status", "scheduled_start"], name="appointment_doctor_slots"),
         ]
         constraints = [
             models.UniqueConstraint(

@@ -215,6 +215,8 @@
 .patient-file-illustration span { color: var(--info); font-size: .7rem; letter-spacing: .06em; font-weight: 750; }
 .patient-document-info h3 { margin-top: .3rem; }
 .patient-document-info p { margin-top: .22rem; font-size: .83rem; }
+.patient-scan-state { display: inline-block; margin-top: .35rem; color: var(--text-muted); font-size: .78rem; }
+.patient-scan-state.danger { color: var(--danger); }
 .patient-document .ds-button { justify-self: start; }
 .patient-documents-list .patient-document { grid-template-columns: auto minmax(0, 1fr); align-items: center; }
 .patient-documents-list .patient-file-illustration { width: 3.2rem; min-height: 3.5rem; }

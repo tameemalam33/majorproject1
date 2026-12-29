@@ -248,6 +248,38 @@ class Slot:
         }
 
 
+class PublicAvailabilityContext:
+    def __init__(self, memberships, availability, exceptions, appointments, home_care, shifts, leave):
+        self.memberships = memberships
+        self.availability = availability
+        self.exceptions = exceptions
+        self.appointments = appointments
+        self.home_care = home_care
+        self.shifts = shifts
+        self.leave = leave
+
+    def conflicts(self, doctor, organization, start, end):
+        intervals = [
+            (first, last, True) for first, last in self.appointments.get(doctor.pk, [])
+            if intersects(start, end, first, last)
+        ]
+        intervals.extend(
+            (first, last, True) for first, last in self.home_care.get(doctor.user_id, [])
+            if intersects(start, end, first, last)
+        )
+        return intervals
+
+    def commitments(self, doctor, organization, start, end):
+        intervals = [
+            (first, last) for shift_org, kind, first, last in self.shifts.get(doctor.user_id, [])
+            if (kind == StaffShift.Kind.OFF_DUTY or shift_org != organization.pk) and intersects(start, end, first, last)
+        ]
+        intervals.extend(
+            (first, last) for first, last in self.leave.get(doctor.user_id, []) if intersects(start, end, first, last)
+        )
+        return intervals
+
+
 def _blocks(day, start, end, breaks):
     """Split working hours at breaks so the slot cadence starts again afterward."""
     cursor = start
@@ -281,30 +313,39 @@ def schedule_windows(day, zone, hours, blocked_hours):
     return slots
 
 
-def available_slots(doctor, organization, day, *, patient=None, exclude_id=None, now=None):
+def available_slots(doctor, organization, day, *, patient=None, exclude_id=None, now=None, context=None):
     zone = organization_zone(organization)
     now = now or timezone.now()
     if day < now.astimezone(zone).date():
         raise SchedulingError("Past dates are not allowed.")
-    exceptions = list(DoctorAvailabilityException.objects.filter(
-        doctor=doctor, organization=organization, date__lte=day, end_date__gte=day,
-    ))
+    exceptions = (
+        [item for item in context.exceptions.get((doctor.pk, organization.pk), [])
+         if item.date <= day <= item.end_date]
+        if context is not None else list(DoctorAvailabilityException.objects.filter(
+            doctor=doctor, organization=organization, date__lte=day, end_date__gte=day,
+        ))
+    )
     blocked = [item for item in exceptions if item.kind == DoctorAvailabilityException.Kind.UNAVAILABLE]
     if any(item.start_time is None for item in blocked):
         return []
     blocked_hours = [(item.start_time, item.end_time) for item in blocked]
     special = [item for item in exceptions if item.kind == DoctorAvailabilityException.Kind.AVAILABLE]
-    hours = special or DoctorAvailability.objects.filter(
-        doctor=doctor, organization=organization, weekday=day.weekday(), is_active=True,
-    ).order_by("start_time")
+    hours = special or (
+        context.availability.get((doctor.pk, organization.pk, day.weekday()), [])
+        if context is not None else DoctorAvailability.objects.filter(
+            doctor=doctor, organization=organization, weekday=day.weekday(), is_active=True,
+        ).order_by("start_time")
+    )
     slots = schedule_windows(day, zone, hours, blocked_hours)
     if not slots:
         return []
     start_limit, end_limit = min(row[2] for row in slots), max(row[3] for row in slots)
-    conflicts = appointment_conflicts(
-        doctor, patient, start_limit, end_limit, exclude_id=exclude_id,
-    )
-    commitments = staff_commitments([doctor.user_id], start_limit, end_limit, organization_id=organization.pk)
+    if context is None:
+        conflicts = appointment_conflicts(doctor, patient, start_limit, end_limit, exclude_id=exclude_id)
+        commitments = staff_commitments([doctor.user_id], start_limit, end_limit, organization_id=organization.pk)
+    else:
+        conflicts = context.conflicts(doctor, organization, start_limit, end_limit)
+        commitments = context.commitments(doctor, organization, start_limit, end_limit)
     result = []
     for start, end, first, last in sorted(slots):
         overlapping = [doctor_conflict for other_start, other_end, doctor_conflict in conflicts
@@ -320,6 +361,90 @@ def available_slots(doctor, organization, day, *, patient=None, exclude_id=None,
             state = "UNAVAILABLE"
         result.append(Slot(start, end, first, last, state))
     return result
+
+
+def build_public_availability_context(profiles, *, now=None):
+    """Batch scheduler inputs for a bounded public discovery scan."""
+    from .homecare_scheduling import active_homecare_reservations
+
+    now = now or timezone.now()
+    profiles = list(profiles)
+    memberships = {profile.pk: list(getattr(profile.user, "public_availability_memberships", [])) for profile in profiles}
+    doctor_ids = [profile.pk for profile in profiles]
+    user_ids = [profile.user_id for profile in profiles]
+    organization_ids = sorted({membership.organization_id for rows in memberships.values() for membership in rows})
+    if not doctor_ids or not organization_ids:
+        return PublicAvailabilityContext(memberships, {}, {}, {}, {}, {}, {})
+    availability = {}
+    for item in DoctorAvailability.objects.filter(
+        doctor_id__in=doctor_ids, organization_id__in=organization_ids, is_active=True,
+    ).order_by("start_time"):
+        availability.setdefault((item.doctor_id, item.organization_id, item.weekday), []).append(item)
+    date_start = now.astimezone(UTC).date() - timedelta(days=1)
+    date_end = date_start + timedelta(days=17)
+    exceptions = {}
+    for item in DoctorAvailabilityException.objects.filter(
+        doctor_id__in=doctor_ids, organization_id__in=organization_ids,
+        date__lte=date_end, end_date__gte=date_start,
+    ):
+        exceptions.setdefault((item.doctor_id, item.organization_id), []).append(item)
+    range_end = now + timedelta(days=17)
+    appointments = {}
+    appointment_rows = overlapping_appointments(
+        Appointment.objects.filter(doctor_id__in=doctor_ids), now, range_end,
+    ).only("appointment_date", "start_time", "end_time", "schedule_timezone", "scheduled_start", "scheduled_end", "doctor_id")
+    for appointment in appointment_rows:
+        first, last = appointment_interval(appointment)
+        if first is not None and last is not None:
+            appointments.setdefault(appointment.doctor_id, []).append((first, last))
+    home_care = {}
+    for first, last, user_id in active_homecare_reservations(now).filter(
+        professional_id__in=user_ids, blocked_from__lt=range_end, blocked_until__gt=now,
+    ).values_list("blocked_from", "blocked_until", "professional_id"):
+        home_care.setdefault(user_id, []).append((first, last))
+    shifts = {}
+    shift_rows = active_roster_assignments(StaffShift.objects.filter(
+        staff_id__in=user_ids, cancelled_at__isnull=True, starts_at__lt=range_end, ends_at__gt=now,
+    ))
+    for user_id, organization_id, kind, first, last in shift_rows.values_list(
+        "staff_id", "organization_id", "kind", "starts_at", "ends_at",
+    ):
+        shifts.setdefault(user_id, []).append((organization_id, kind, first, last))
+    leave = {}
+    leave_rows = active_roster_assignments(StaffLeave.objects.filter(
+        staff_id__in=user_ids, status=StaffLeave.Status.APPROVED, starts_at__lt=range_end, ends_at__gt=now,
+    ))
+    for user_id, first, last in leave_rows.values_list("staff_id", "starts_at", "ends_at"):
+        leave.setdefault(user_id, []).append((first, last))
+    return PublicAvailabilityContext(memberships, availability, exceptions, appointments, home_care, shifts, leave)
+
+
+def next_public_slot(doctor, *, days=7, start_day=None, memberships_queryset=None, now=None, context=None):
+    """Use the booking slot generator for a bounded public availability search."""
+    now = now or timezone.now()
+    memberships = (context.memberships.get(doctor.pk, []) if context is not None else memberships_queryset) if (context is not None or memberships_queryset is not None) else OrganizationMembership.objects.filter(
+        user_id=doctor.user_id, role=User.Role.DOCTOR, is_active=True,
+        organization__verification_status="APPROVED",
+    ).select_related("organization")
+    for membership in memberships:
+        organization = membership.organization
+        first_day = start_day or now.astimezone(organization_zone(organization)).date()
+        for offset in range(days):
+            day = first_day + timedelta(days=offset)
+            try:
+                slot = next((item for item in available_slots(doctor, organization, day, now=now, context=context)
+                             if item.state == "AVAILABLE"), None)
+            except SchedulingError:
+                slot = None
+            if slot is not None:
+                return {
+                    "scheduled_start": slot.scheduled_start.isoformat(),
+                    "scheduled_end": slot.scheduled_end.isoformat(),
+                    "timezone": organization.scheduling_timezone,
+                    "organization_id": organization.pk,
+                    "organization_name": organization.name,
+                }
+    return None
 
 
 def require_available_slot(doctor, organization, day, start_time, patient, *, exclude_id=None):

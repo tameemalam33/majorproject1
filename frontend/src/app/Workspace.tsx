@@ -115,7 +115,7 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
             <Menu size={22} aria-hidden="true" />
           </Button>
           <div className="workspace-location"><span>{workspace.label}</span><strong>{sections[section] ?? "Book an appointment"}</strong></div>
-          <a className="workspace-website-link" href="/" onClick={event => followLink(event)}>
+          <a className="workspace-website-link" href="/" aria-label="Visit Mediqo website" onClick={event => followLink(event)}>
             <Globe2 size={17} aria-hidden="true" /><span>Visit website</span>
           </a>
           <Button variant="ghost" icon className="workspace-theme-toggle" onClick={onToggleTheme}

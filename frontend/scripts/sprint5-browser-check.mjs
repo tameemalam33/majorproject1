@@ -138,6 +138,32 @@ try {
       const validationMessage = await page.getByRole("alert").innerText();
       if (!/phone number/i.test(validationMessage)) failedChecks.push("Signup client-side phone validation did not appear.");
       results.push({ route: "signup-client-validation", viewport: viewportWidth, status: "passed", externalRequestSent: false });
+
+      const syntheticSlotStart = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      await page.route("**/api/public/doctors/**", route => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+        count: 1, page: 1, page_size: 12, has_next: false, has_previous: false, results: [{ id: 41, name: "Synthetic Doctor",
+          specialization: "Cardiology", qualification: "MBBS", experience_years: 12, consultation_fee: "800", bio: "Synthetic UI provider",
+          rating_average: 4.8, rating_count: 6, rating_score: 4.7, distance_km: 1.2,
+          organizations: [{ id: 51, name: "Synthetic Clinic", type: "CLINIC", city: "Hyderabad", state: "Telangana",
+            address: "Ameerpet", latitude: "17.4375", longitude: "78.4483" }] }],
+      }) }));
+      await page.route("**/api/public/next-available/**", route => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({
+        days: 7, results: [{ doctor_id: 41, next_available: { scheduled_start: syntheticSlotStart,
+          scheduled_end: new Date(Date.parse(syntheticSlotStart) + 30 * 60 * 1000).toISOString(), timezone: "Asia/Kolkata",
+          organization_id: 51, organization_name: "Synthetic Clinic" } }],
+      }) }));
+      await page.route("https://www.openstreetmap.org/**", route => route.fulfill({ status: 200, contentType: "text/html", body: "<html><body>Synthetic map surface</body></html>" }));
+      await page.goto(new URL("/doctors", frontendUrl).toString(), { waitUntil: "domcontentloaded" });
+      await page.getByText("Synthetic Doctor", { exact: true }).waitFor({ state: "visible" });
+      await page.getByText(/Next available:/).waitFor({ state: "visible" });
+      await page.getByRole("button", { name: "Map", exact: true }).click();
+      const mapVisible = await page.getByTitle("Map showing Synthetic Doctor").count() === 1;
+      const directionsHref = await page.getByRole("link", { name: "Open directions in OpenStreetMap" }).getAttribute("href");
+      const mapOverflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
+      await page.screenshot({ path: path.join(reportDir, "doctor-map-390.png"), fullPage: true });
+      if (!mapVisible || !directionsHref?.includes("17.4375") || mapOverflow) failedChecks.push("Synthetic provider map, directions, or mobile layout check failed.");
+      results.push({ route: "doctor-map-and-next-slot", viewport: viewportWidth, status: mapVisible && !!directionsHref && !mapOverflow ? "passed" : "failed",
+        screenshot: "doctor-map-390.png", syntheticSlotVisible: true, mapVisible, directionsLink: !!directionsHref, horizontalOverflow: mapOverflow });
     }
     if (viewportWidth === 1440) {
       await page.goto(new URL("/", frontendUrl).toString(), { waitUntil: "domcontentloaded" });
@@ -155,6 +181,32 @@ try {
       await page.screenshot({ path: path.join(reportDir, "landing-dark-1440.png"), fullPage: true });
       results.push({ route: "landing-dark", viewport: viewportWidth, status: darkThemeApplied ? "passed" : "failed",
         screenshot: "landing-dark-1440.png", darkThemeApplied, axe: { violations: darkAxe } });
+    }
+    if ([390, 768, 1440].includes(viewportWidth)) {
+      for (const route of ["/doctors", "/hospitals"]) {
+        await page.goto(new URL(route, frontendUrl).toString(), { waitUntil: "domcontentloaded" });
+        await page.locator("h1").first().waitFor({ state: "visible", timeout: 10000 });
+        if (await page.locator(".public-site[data-theme=dark]").count() !== 1) {
+          await page.getByRole("button", { name: "Use dark theme" }).click();
+        }
+        const darkThemeApplied = await page.locator(".public-site[data-theme=dark]").count() === 1;
+        await page.addScriptTag({ path: axePath });
+        const darkAxe = await page.evaluate(async () => {
+          const report = await window.axe.run(document, {
+            runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"] },
+          });
+          return report.violations.map(item => ({ id: item.id, impact: item.impact, nodes: item.nodes.length }));
+        });
+        const dimensions = await page.evaluate(() => ({ viewport: document.documentElement.clientWidth, document: document.documentElement.scrollWidth }));
+        const horizontalOverflow = dimensions.document > dimensions.viewport;
+        const screenshot = `${route.slice(1)}-dark-${viewportWidth}.png`;
+        await page.screenshot({ path: path.join(reportDir, screenshot), fullPage: true });
+        results.push({ route: `${route}-dark`, viewport: viewportWidth, status: darkThemeApplied && !horizontalOverflow && darkAxe.length === 0 ? "passed" : "failed",
+          screenshot, darkThemeApplied, horizontalOverflow, axe: { violations: darkAxe } });
+        if (!darkThemeApplied) failedChecks.push(`${route}: dark theme did not apply at ${viewportWidth}px.`);
+        if (horizontalOverflow) failedChecks.push(`${route}: horizontal overflow in dark theme at ${viewportWidth}px.`);
+        if (darkAxe.length) failedChecks.push(`${route}: ${darkAxe.length} dark theme accessibility violation(s) at ${viewportWidth}px.`);
+      }
     }
     await context.close();
   }
