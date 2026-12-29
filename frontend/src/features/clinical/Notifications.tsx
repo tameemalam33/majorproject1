@@ -6,6 +6,7 @@ import { protectedRequest, useProtectedResource } from "../../lib/protectedResou
 import { displayDate } from "../patient/patientData";
 import { ClinicalEmpty, ClinicalHeader, ClinicalLink, ClinicalResult, Feedback, Panel, useClinicalAction } from "./ClinicalUI";
 import { clinicalHref } from "./clinicalData";
+import { notificationSection } from "./notificationDestination.mjs";
 
 const labels: Record<string, string> = {
   APPOINTMENT_CONFIRMED: "Appointment confirmed", APPOINTMENT_CANCELLED: "Appointment cancelled",
@@ -49,24 +50,11 @@ export default function Notifications({ role, organizationId }: { role: Role; or
   }
 
   function destination(item: Notice) {
-    if (item.kind.startsWith("HOME_CARE_")) {
-      if (!(role === "PATIENT" || role === "DOCTOR" || role === "NURSE" || role === "ORGANIZATION_ADMIN" || role === "RECEPTIONIST")) return;
-      const path = workspacePath(role, "home-care", organizationId);
-      const key = item.kind === "HOME_CARE_PLAN" ? "plans" : `visit=${item.subject_id}`;
-      return path + (path.includes("?") ? "&" : "?") + key;
-    }
-    if (role === "PATIENT") {
-      if (item.kind === "PRESCRIPTION_ISSUED") return workspacePath(role, "prescriptions");
-      if (item.kind === "FOLLOW_UP" || item.kind === "FOLLOW_UP_REMINDER") return workspacePath(role, "follow-ups");
-      if (item.kind === "MEDICATION_REMINDER") return workspacePath(role, "medication-reminders");
-      if (item.kind === "MEDICAL_RECORD_UPDATED") return workspacePath(role, "records");
-      if (item.kind === "VAULT_PERMISSION_CHANGED") return workspacePath(role, "access-control");
-      if (item.kind === "COMPLAINT_UPDATED") return workspacePath(role, "feedback");
-      return workspacePath(role, "appointments") + "?appointment=" + item.subject_id;
-    }
-    // Inboxes are user-scoped. The clinician selects the care organization before opening any record.
-    if (role === "DOCTOR") return clinicalHref(role, "appointments", organizationId);
-    if (role === "NURSE") return clinicalHref(role, "assignments", organizationId);
+    const section = notificationSection(item.kind, role);
+    if (!section) return;
+    return role === "DOCTOR" || role === "NURSE"
+      ? clinicalHref(role, section, organizationId)
+      : workspacePath(role, section, organizationId);
   }
 
   return <div className="clinical clinical-stack">

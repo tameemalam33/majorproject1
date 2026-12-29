@@ -1,7 +1,10 @@
 import datetime
+from io import BytesIO
 from unittest.mock import MagicMock, patch
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
 from django.utils import timezone
+from PIL import Image
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -19,6 +22,7 @@ from core.models import (
     CareTask,
 )
 from core.platform_models import PlatformGrant, PlatformPermission
+from core.doctor_photo_storage import DoctorPhotoError, sanitized_webp
 
 
 class DoctorDashboardApiTests(TestCase):
@@ -171,6 +175,91 @@ class DoctorDashboardApiTests(TestCase):
             **self.auth_headers,
         )
         self.assertEqual(bad_patch.status_code, status.HTTP_400_BAD_REQUEST)
+
+        arbitrary_photo = self.client.patch(
+            "/api/doctor/profile/", {"profile_picture_url": "https://example.invalid/doctor.png"},
+            format="json", **self.auth_headers,
+        )
+        self.assertEqual(arbitrary_photo.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch("core.views.get_supabase_user")
+    @patch("core.views.upload_photo")
+    @patch("core.views.delete_photo")
+    def test_secure_doctor_photo_replacement_owns_cleanup(self, delete_photo, upload_photo, get_user):
+        get_user.return_value = self.mock_auth_user
+        old_url = "https://synthetic-project.supabase.co/storage/v1/object/public/profile-photos/11111111-1111-1111-1111-111111111111/old.webp"
+        new_url = "https://synthetic-project.supabase.co/storage/v1/object/public/profile-photos/11111111-1111-1111-1111-111111111111/new.webp"
+        self.doctor_profile.profile_picture_url = old_url
+        self.doctor_profile.save(update_fields=["profile_picture_url"])
+        upload_photo.return_value = ("11111111-1111-1111-1111-111111111111/new.webp", new_url)
+        with override_settings(SUPABASE_URL="https://synthetic-project.supabase.co"):
+            content = BytesIO()
+            Image.new("RGB", (20, 20), "blue").save(content, format="PNG")
+            content.seek(0)
+            image = SimpleUploadedFile("doctor.png", content.read(), content_type="image/png")
+            response = self.client.post("/api/doctor/profile/photo/", {"photo": image}, format="multipart", **self.auth_headers)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["profile"]["profile_picture_url"], new_url)
+        upload_photo.assert_called_once()
+        delete_photo.assert_called_once_with(
+            "11111111-1111-1111-1111-111111111111/old.webp", "11111111-1111-1111-1111-111111111111",
+        )
+        self.doctor_profile.refresh_from_db()
+        self.assertEqual(self.doctor_profile.profile_picture_url, new_url)
+
+    @patch("core.views.get_supabase_user")
+    @patch("core.views.get_supabase_admin_client")
+    def test_spoofed_image_upload_is_rejected_before_storage(self, storage_client, get_user):
+        get_user.return_value = self.mock_auth_user
+        fake = SimpleUploadedFile("doctor.png", b"not a PNG payload", content_type="image/png")
+        with override_settings(SUPABASE_URL="https://synthetic-project.supabase.co", SUPABASE_SECRET_KEY="synthetic-only"):
+            response = self.client.post("/api/doctor/profile/photo/", {"photo": fake}, format="multipart", **self.auth_headers)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        storage_client.assert_not_called()
+
+    @patch("core.views.get_supabase_user")
+    @patch("core.views.delete_photo")
+    def test_doctor_can_remove_profile_link_without_deleting_foreign_storage_object(self, delete_photo, get_user):
+        get_user.return_value = self.mock_auth_user
+        self.doctor_profile.profile_picture_url = "https://synthetic-project.supabase.co/storage/v1/object/public/profile-photos/22222222-2222-2222-2222-222222222222/foreign.webp"
+        self.doctor_profile.save(update_fields=["profile_picture_url"])
+        with override_settings(SUPABASE_URL="https://synthetic-project.supabase.co"):
+            response = self.client.delete("/api/doctor/profile/photo/", **self.auth_headers)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.data["cleanup_pending"])
+        delete_photo.assert_not_called()
+        self.doctor_profile.refresh_from_db()
+        self.assertEqual(self.doctor_profile.profile_picture_url, "")
+
+    def test_doctor_photo_decoder_reencodes_images_and_rejects_mime_spoofing(self):
+        for source_format, extension, mime in (("PNG", "png", "image/png"), ("JPEG", "jpg", "image/jpeg"), ("WEBP", "webp", "image/webp")):
+            content = BytesIO()
+            Image.new("RGB", (12, 12), "red").save(content, format=source_format)
+            valid = SimpleUploadedFile(f"doctor.{extension}", content.getvalue(), content_type=mime)
+            encoded = sanitized_webp(valid)
+            with Image.open(BytesIO(encoded)) as decoded:
+                self.assertEqual(decoded.format, "WEBP")
+        with self.assertRaises(DoctorPhotoError):
+            sanitized_webp(SimpleUploadedFile("doctor.png", b"not image data", content_type="image/png"))
+        with self.assertRaises(DoctorPhotoError):
+            sanitized_webp(SimpleUploadedFile("doctor.png", b"x" * (5 * 1024 * 1024 + 1), content_type="image/png"))
+        oversized_dimensions = BytesIO()
+        Image.new("RGB", (8193, 1), "red").save(oversized_dimensions, format="PNG")
+        with self.assertRaises(DoctorPhotoError):
+            sanitized_webp(SimpleUploadedFile("doctor.png", oversized_dimensions.getvalue(), content_type="image/png"))
+
+    @patch("core.views.get_supabase_user")
+    @patch("core.views.upload_photo")
+    @patch("core.views.delete_photo")
+    def test_non_doctor_cannot_replace_or_delete_a_doctor_photo(self, delete_photo, upload_photo, get_user):
+        get_user.return_value = MagicMock(id="22222222-2222-2222-2222-222222222222", email=self.patient_user.email)
+        data = SimpleUploadedFile("doctor.png", b"synthetic", content_type="image/png")
+        post = self.client.post("/api/doctor/profile/photo/", {"photo": data}, format="multipart", **self.auth_headers)
+        delete = self.client.delete("/api/doctor/profile/photo/", **self.auth_headers)
+        self.assertEqual(post.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(delete.status_code, status.HTTP_403_FORBIDDEN)
+        upload_photo.assert_not_called()
+        delete_photo.assert_not_called()
 
     @patch("core.views.get_supabase_user")
     def test_doctor_availability_multiple_shifts_and_overlap(self, mock_get_user):

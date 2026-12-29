@@ -5,19 +5,22 @@ from hashlib import sha256
 from tempfile import SpooledTemporaryFile
 from collections.abc import Mapping
 from datetime import datetime
+from math import cos, radians
 import secrets
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.migrations.executor import MigrationExecutor
-from django.db.models import Avg, Count, F, Prefetch, Q, Subquery
+from django.db.models import Avg, Case, Count, F, FloatField, IntegerField, OuterRef, Prefetch, Q, Subquery, Value, When, ExpressionWrapper
+from django.db.models.functions import ACos, Coalesce, Cos, Greatest, Least, Radians, Sin
 from django.http import StreamingHttpResponse
 from django.utils.http import content_disposition_header
 from django.utils import timezone
 from django.views.decorators.cache import never_cache
 
 from rest_framework import status
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, parser_classes, permission_classes
+from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from supabase_auth.errors import AuthApiError, AuthRetryableError, AuthUnknownError
@@ -80,6 +83,7 @@ from .vault_services import (
     get_patient_health_summary,
 )
 from .publishing_services import publication_error, visible_healthcare_stories
+from .doctor_photo_storage import DoctorPhotoError, delete_photo, owned_photo_path, upload_photo
 from .notifications import notify
 from .supabase_client import create_supabase_client
 from .vault_storage import (
@@ -100,9 +104,10 @@ from .platform_access import PlatformPermission, require_platform
 from .notifications import notify
 from .queue_models import InAppNotification
 from .scheduling import (
-    ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, doctor_appointment_data,
+    ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, build_public_availability_context, doctor_appointment_data, next_public_slot,
     cancel_locked_appointment, lock_schedule_accounts, organization_zone, require_mutable_appointment, upcoming_filter,
 )
+from .public_pagination import page_window, paginate_rows
 
 
 def get_supabase_admin_client():
@@ -147,6 +152,63 @@ def get_supabase_client():
             )
         _supabase_client = create_supabase_client(supabase_url, supabase_key)
     return _supabase_client
+
+
+def _public_geo_params(params):
+    raw_latitude = params.get("latitude")
+    raw_longitude = params.get("longitude")
+    raw_radius = params.get("radius_km")
+    if raw_latitude in (None, "") and raw_longitude in (None, ""):
+        latitude = longitude = None
+    elif raw_latitude in (None, "") or raw_longitude in (None, ""):
+        return None, None, None, Response({"error": "Provide both latitude and longitude."}, status=status.HTTP_400_BAD_REQUEST)
+    else:
+        try:
+            latitude, longitude = float(raw_latitude), float(raw_longitude)
+        except (TypeError, ValueError):
+            return None, None, None, Response({"error": "Provide valid coordinates."}, status=status.HTTP_400_BAD_REQUEST)
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            return None, None, None, Response({"error": "Coordinates are outside valid ranges."}, status=status.HTTP_400_BAD_REQUEST)
+    radius_km = None
+    if raw_radius not in (None, ""):
+        try:
+            radius_km = float(raw_radius)
+        except (TypeError, ValueError):
+            return None, None, None, Response({"error": "Provide a valid radius in kilometers."}, status=status.HTTP_400_BAD_REQUEST)
+        if not 0 < radius_km <= 500:
+            return None, None, None, Response({"error": "Radius must be between 0 and 500 km."}, status=status.HTTP_400_BAD_REQUEST)
+        if latitude is None:
+            return None, None, None, Response({"error": "Radius filtering needs a valid current location."}, status=status.HTTP_400_BAD_REQUEST)
+    return latitude, longitude, radius_km, None
+
+
+def _haversine_km(latitude, longitude, latitude_field, longitude_field):
+    central_cosine = (
+        Cos(Radians(Value(float(latitude)))) * Cos(Radians(F(latitude_field)))
+        * Cos(Radians(F(longitude_field) - Value(float(longitude))))
+        + Sin(Radians(Value(float(latitude)))) * Sin(Radians(F(latitude_field)))
+    )
+    return Case(
+        When(**{f"{latitude_field}__range": (-90, 90), f"{longitude_field}__range": (-180, 180)},
+             then=ExpressionWrapper(Value(6371.0088) * ACos(Least(Value(1.0), Greatest(Value(-1.0), central_cosine))),
+                                    output_field=FloatField())),
+        default=Value(None, output_field=FloatField()), output_field=FloatField(),
+    )
+
+
+def _within_geo_bounding_box(queryset, latitude, longitude, radius_km, latitude_field, longitude_field):
+    if radius_km is None:
+        return queryset
+    latitude_delta = radius_km / 110.574
+    longitude_delta = min(180.0, radius_km / (111.32 * max(abs(cos(radians(latitude))), 0.01)))
+    latitude_low, latitude_high = max(-90.0, latitude - latitude_delta), min(90.0, latitude + latitude_delta)
+    queryset = queryset.filter(**{f"{latitude_field}__gte": latitude_low, f"{latitude_field}__lte": latitude_high})
+    longitude_low, longitude_high = longitude - longitude_delta, longitude + longitude_delta
+    if longitude_low < -180:
+        return queryset.filter(Q(**{f"{longitude_field}__gte": longitude_low + 360}) | Q(**{f"{longitude_field}__lte": longitude_high}))
+    if longitude_high > 180:
+        return queryset.filter(Q(**{f"{longitude_field}__gte": longitude_low}) | Q(**{f"{longitude_field}__lte": longitude_high - 360}))
+    return queryset.filter(**{f"{longitude_field}__gte": longitude_low, f"{longitude_field}__lte": longitude_high})
 
 
 class AuthenticationUnavailable(Exception):
@@ -408,7 +470,7 @@ def sync_profile(request):
         status=status.HTTP_200_OK,
     )
 #public doctor directory
-@api_view(["GET"])
+@api_view(["GET", "POST"])
 @permission_classes([AllowAny])
 def public_doctors(request):
     """
@@ -416,6 +478,7 @@ def public_doctors(request):
     approved hospitals or clinics.
     """
 
+    params = request.data if request.method == "POST" else request.query_params
     doctors = (
         DoctorProfile.objects
         .filter(
@@ -427,20 +490,12 @@ def public_doctors(request):
             user__organization_memberships__organization__verification_status="APPROVED",
         )
         .select_related("user")
-        .prefetch_related(Prefetch(
-            "user__organization_memberships",
-            queryset=OrganizationMembership.objects.filter(
-                is_active=True,
-                role="DOCTOR",
-                organization__verification_status="APPROVED",
-            ).select_related("organization"),
-            to_attr="public_doctor_memberships",
-        ))
         .distinct()
+        .order_by("user__last_name", "user__first_name", "pk")
     )
 
     # Search by doctor name or specialization
-    search = request.query_params.get("search", "").strip()
+    search = str(params.get("search", "")).strip()
 
     if search:
         doctors = doctors.filter(
@@ -453,17 +508,31 @@ def public_doctors(request):
         )
 
     # Filter by specialization
-    specialization = request.query_params.get(
+    specialization = str(params.get(
         "specialization", ""
-    ).strip()
+    )).strip()
 
     if specialization:
         doctors = doctors.filter(
             specialization__icontains=specialization
         )
 
+    experience_min = str(params.get("experience_min", "")).strip()
+    if experience_min:
+        if not experience_min.isdecimal() or int(experience_min) > 80:
+            return Response({"error": "Invalid minimum experience."}, status=status.HTTP_400_BAD_REQUEST)
+        doctors = doctors.filter(experience_years__gte=int(experience_min))
+
+    organization_id = str(params.get("organization", "")).strip()
+    if organization_id:
+        if not organization_id.isdecimal():
+            return Response({"error": "Invalid hospital filter."}, status=status.HTTP_400_BAD_REQUEST)
+        doctors = doctors.filter(user__organization_memberships__organization_id=int(organization_id),
+                                 user__organization_memberships__is_active=True,
+                                 user__organization_memberships__organization__verification_status="APPROVED").distinct()
+
     # Filter by city
-    city = request.query_params.get("city", "").strip()
+    city = str(params.get("city", "")).strip()
 
     if city:
         doctors = doctors.filter(
@@ -473,7 +542,7 @@ def public_doctors(request):
         ).distinct()
 
     # Filter by minimum consultation fee
-    min_fee = request.query_params.get("min_fee")
+    min_fee = params.get("min_fee")
 
     if min_fee:
         try:
@@ -487,7 +556,7 @@ def public_doctors(request):
             )
 
     # Filter by maximum consultation fee
-    max_fee = request.query_params.get("max_fee")
+    max_fee = params.get("max_fee")
 
     if max_fee:
         try:
@@ -500,26 +569,117 @@ def public_doctors(request):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-    results = []
-    doctor_ids = [doctor.pk for doctor in doctors]
-    rating_rows = AppointmentFeedback.objects.filter(
-        appointment__doctor_id__in=doctor_ids, appointment__status=Appointment.Status.COMPLETED,
-    ).values("appointment__doctor_id").annotate(
-        review_count=Count("pk"), service_average=Avg("service_rating"),
-        waiting_average=Avg("waiting_rating"), professionalism_average=Avg("professionalism_rating"),
-    )
-    rating_by_doctor = {}
-    total_reviews = 0
-    total_rating_sum = 0.0
-    for row in rating_rows:
-        average = sum(float(row[key]) for key in ("service_average", "waiting_average", "professionalism_average")) / 3
-        count = int(row["review_count"])
-        rating_by_doctor[row["appointment__doctor_id"]] = {"count": count, "average": average}
-        total_reviews += count
-        total_rating_sum += average * count
-    prior_average = total_rating_sum / total_reviews if total_reviews else 0
+    pagination, pagination_error = page_window(request)
+    if pagination_error:
+        return pagination_error
+    minimum_rating = str(params.get("min_rating", "")).strip()
+    if minimum_rating:
+        try:
+            threshold = float(minimum_rating)
+        except ValueError:
+            return Response({"error": "Invalid minimum rating."}, status=status.HTTP_400_BAD_REQUEST)
+        if not 0 <= threshold <= 5:
+            return Response({"error": "Minimum rating must be between 0 and 5."}, status=status.HTTP_400_BAD_REQUEST)
 
-    for doctor in doctors:
+    sort = str(params.get("sort", "relevance"))
+    if sort not in ("relevance", "top-rated", "lowest-fee", "distance"):
+        return Response({"error": "Unsupported sort value."}, status=status.HTTP_400_BAD_REQUEST)
+
+    latitude, longitude, radius_km, geo_error = _public_geo_params(params)
+    if geo_error is not None:
+        return geo_error
+    if latitude is not None:
+        distance_memberships = OrganizationMembership.objects.filter(
+            user_id=OuterRef("user_id"), is_active=True, role=OrganizationMembership.MembershipRole.DOCTOR,
+            organization__verification_status=Organization.VerificationStatus.APPROVED,
+            organization__latitude__isnull=False, organization__longitude__isnull=False,
+        )
+        distance_memberships = _within_geo_bounding_box(
+            distance_memberships, latitude, longitude, radius_km,
+            "organization__latitude", "organization__longitude",
+        ).annotate(_distance_km=_haversine_km(latitude, longitude, "organization__latitude", "organization__longitude"))
+        doctors = doctors.annotate(
+            distance_km=Subquery(distance_memberships.order_by(F("_distance_km").asc(nulls_last=True), "organization_id").values("_distance_km")[:1],
+                                 output_field=FloatField())
+        )
+        if radius_km is not None:
+            doctors = doctors.filter(distance_km__lte=radius_km)
+        if sort == "distance":
+            doctors = doctors.order_by(F("distance_km").asc(nulls_last=True), "user__last_name", "user__first_name", "pk")
+    elif sort == "distance":
+        return Response({"error": "Nearby sorting needs a valid current location."}, status=status.HTTP_400_BAD_REQUEST)
+
+    rating_rows = AppointmentFeedback.objects.filter(
+        appointment__doctor_id=OuterRef("pk"), appointment__status=Appointment.Status.COMPLETED,
+    ).order_by().values("appointment__doctor_id").annotate(
+        review_count=Count("pk"),
+        rating_average=Avg(ExpressionWrapper(
+            (F("service_rating") + F("waiting_rating") + F("professionalism_rating")) / Value(3.0),
+            output_field=FloatField(),
+        )),
+    )
+    overall_prior = AppointmentFeedback.objects.filter(
+        appointment__status=Appointment.Status.COMPLETED,
+    ).aggregate(prior=Avg(ExpressionWrapper(
+        (F("service_rating") + F("waiting_rating") + F("professionalism_rating")) / Value(3.0),
+        output_field=FloatField(),
+    )))['prior'] or 0
+    doctors = doctors.annotate(
+        rating_count=Coalesce(Subquery(rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
+        rating_average=Subquery(rating_rows.values("rating_average")[:1], output_field=FloatField()),
+    ).annotate(
+        rating_score=ExpressionWrapper(
+            (F("rating_count") * F("rating_average") + Value(5.0 * float(overall_prior)))
+            / (F("rating_count") + Value(5.0)), output_field=FloatField(),
+        )
+    )
+    if minimum_rating:
+        doctors = doctors.filter(rating_average__gte=threshold)
+    if sort == "top-rated":
+        doctors = doctors.order_by(F("rating_score").desc(nulls_last=True), "-rating_count", "user__last_name", "user__first_name", "pk")
+    elif sort == "lowest-fee":
+        doctors = doctors.order_by("consultation_fee", "user__last_name", "user__first_name", "pk")
+
+    availability_days = str(params.get("availability_within_days", "")).strip()
+    available_slots_by_doctor = {}
+    if availability_days:
+        if not availability_days.isdecimal() or not 1 <= int(availability_days) <= 14:
+            return Response({"error": "Availability window must be between 1 and 14 days."}, status=status.HTTP_400_BAD_REQUEST)
+        candidate_ids = list(doctors.values_list("pk", flat=True))
+        candidate_profiles = DoctorProfile.objects.filter(pk__in=candidate_ids).select_related("user").prefetch_related(Prefetch(
+            "user__organization_memberships",
+            queryset=OrganizationMembership.objects.filter(
+                is_active=True, role=OrganizationMembership.MembershipRole.DOCTOR,
+                organization__verification_status=Organization.VerificationStatus.APPROVED,
+            ).select_related("organization"),
+            to_attr="public_availability_memberships",
+        ))
+        candidate_profiles = list(candidate_profiles)
+        availability_context = build_public_availability_context(candidate_profiles)
+        matching_ids = []
+        for candidate in candidate_profiles:
+            next_slot = next_public_slot(
+                candidate, days=int(availability_days),
+                memberships_queryset=candidate.user.public_availability_memberships,
+                context=availability_context,
+            )
+            if next_slot is not None:
+                matching_ids.append(candidate.pk)
+                available_slots_by_doctor[candidate.pk] = next_slot
+        doctors = doctors.filter(pk__in=matching_ids)
+
+    page, page_size = pagination
+    total = doctors.count()
+    start = (page - 1) * page_size
+    doctor_page = list(doctors[start:start + page_size].select_related("user").prefetch_related(Prefetch(
+        "user__organization_memberships",
+        queryset=OrganizationMembership.objects.filter(
+            is_active=True, role="DOCTOR", organization__verification_status="APPROVED",
+        ).select_related("organization"),
+        to_attr="public_doctor_memberships",
+    )))
+    results = []
+    for doctor in doctor_page:
         user = doctor.user
 
         organizations = []
@@ -548,33 +708,29 @@ def public_doctors(request):
             "consultation_fee": str(doctor.consultation_fee),
             "bio": doctor.bio,
             "profile_picture_url": doctor.profile_picture_url,
+            "is_license_verified": bool(doctor.is_verified),
             "organizations": organizations,
-            "rating_average": round(rating_by_doctor.get(doctor.pk, {}).get("average", 0), 1)
-                if rating_by_doctor.get(doctor.pk) else None,
-            "rating_count": rating_by_doctor.get(doctor.pk, {}).get("count", 0),
-            "rating_score": round(
-                (rating_by_doctor[doctor.pk]["count"] * rating_by_doctor[doctor.pk]["average"] + 5 * prior_average)
-                / (rating_by_doctor[doctor.pk]["count"] + 5), 3,
-            ) if rating_by_doctor.get(doctor.pk) else None,
+            "rating_average": round(float(doctor.rating_average), 1) if doctor.rating_average is not None else None,
+            "rating_count": doctor.rating_count,
+            "rating_score": round(float(doctor.rating_score), 3) if doctor.rating_average is not None else None,
+            "distance_km": round(float(doctor.distance_km), 2) if getattr(doctor, "distance_km", None) is not None else None,
+            "next_available": available_slots_by_doctor.get(doctor.pk),
         })
-
-    if request.query_params.get("sort") == "top-rated":
-        results.sort(key=lambda row: (row["rating_score"] is not None, row["rating_score"] or 0,
-                                      row["rating_count"], row["name"].casefold()), reverse=True)
-
     return Response({
-        "count": len(results),
+        "count": total, "page": page, "page_size": page_size,
+        "has_next": start + page_size < total, "has_previous": page > 1 and start < total,
         "results": results,
     })
 
 #public hospital and clinic directory
-@api_view(["GET"])
+@api_view(["GET", "POST"])
 @permission_classes([AllowAny])
 def public_hospitals(request):
     """
     Public directory of approved hospitals and clinics.
     """
 
+    params = request.data if request.method == "POST" else request.query_params
     organizations = (
         Organization.objects
         .filter(
@@ -599,7 +755,7 @@ def public_hospitals(request):
     )
 
     # Search by hospital or clinic name
-    search = request.query_params.get("search", "").strip()
+    search = str(params.get("search", "")).strip()
 
     if search:
         organizations = organizations.filter(
@@ -608,10 +764,11 @@ def public_hospitals(request):
             | Q(state__icontains=search)
             | Q(address_line__icontains=search)
             | Q(postal_code__icontains=search)
-        )
+            | Q(departments__name__icontains=search, departments__is_active=True)
+        ).distinct()
 
     # Filter by city
-    city = request.query_params.get("city", "").strip()
+    city = str(params.get("city", "")).strip()
 
     if city:
         organizations = organizations.filter(
@@ -619,9 +776,9 @@ def public_hospitals(request):
         )
 
     # Filter by organization type
-    organization_type = request.query_params.get(
+    organization_type = str(params.get(
         "type", ""
-    ).strip().upper()
+    )).strip().upper()
 
     if organization_type:
         if organization_type not in ["HOSPITAL", "CLINIC"]:
@@ -634,13 +791,37 @@ def public_hospitals(request):
             organization_type=organization_type
         )
 
+    latitude, longitude, radius_km, geo_error = _public_geo_params(params)
+    if geo_error is not None:
+        return geo_error
+    sort = str(params.get("sort", "relevance"))
+    if sort not in ("relevance", "distance"):
+        return Response({"error": "Unsupported sort value."}, status=status.HTTP_400_BAD_REQUEST)
+    if latitude is not None:
+        organizations = _within_geo_bounding_box(organizations, latitude, longitude, radius_km, "latitude", "longitude")
+        organizations = organizations.annotate(distance_km=_haversine_km(latitude, longitude, "latitude", "longitude"))
+        if radius_km is not None:
+            organizations = organizations.filter(distance_km__lte=radius_km)
+        if sort == "distance":
+            organizations = organizations.order_by(F("distance_km").asc(nulls_last=True), "name", "pk")
+    elif sort == "distance":
+        return Response({"error": "Nearby sorting needs a valid current location."}, status=status.HTTP_400_BAD_REQUEST)
+
+    pagination, pagination_error = page_window(request)
+    if pagination_error:
+        return pagination_error
+    page, page_size = pagination
+    total = organizations.count()
+    start = (page - 1) * page_size
+    page_organizations = organizations[start:start + page_size]
     results = []
 
-    for organization in organizations:
+    for organization in page_organizations:
         results.append({
             "id": organization.id,
             "name": organization.name,
             "type": organization.organization_type,
+            "verification_status": organization.verification_status,
             "address": organization.address_line,
             "city": organization.city,
             "state": organization.state,
@@ -660,12 +841,12 @@ def public_hospitals(request):
                 for department in organization.public_departments
             ],
             "doctor_count": organization.public_doctor_count,
+            "distance_km": round(float(organization.distance_km), 2) if getattr(organization, "distance_km", None) is not None else None,
         })
 
-    return Response({
-        "count": len(results),
-        "results": results,
-    })
+    return Response({"count": total, "page": page, "page_size": page_size,
+                     "has_next": start + page_size < total, "has_previous": page > 1 and start < total,
+                     "results": results})
 
 
 
@@ -3356,6 +3537,12 @@ def doctor_profile(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
+    if "profile_picture_url" in data:
+        return Response(
+            {"error": "Use the secure professional photo upload or removal action."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
     if "bio" in data:
         doctor.bio = str(data["bio"]).strip()
 
@@ -3408,9 +3595,68 @@ def doctor_profile(request):
             "experience_years": doctor.experience_years,
             "consultation_fee": str(doctor.consultation_fee),
             "bio": doctor.bio,
+            "profile_picture_url": doctor.profile_picture_url,
             "is_verified": doctor.is_verified,
         }
     }, status=status.HTTP_200_OK)
+
+
+@api_view(["POST", "DELETE"])
+@permission_classes([AllowAny])
+@parser_classes([MultiPartParser, FormParser])
+def doctor_profile_photo(request):
+    """Store photos for verified doctors; let active doctors remove their own photo."""
+    if request.method == "DELETE":
+        user, error_response = get_active_local_user(request, User.Role.DOCTOR)
+        if error_response:
+            return error_response
+        doctor = DoctorProfile.objects.filter(user=user).first()
+        if doctor is None:
+            return Response({"error": "Doctor profile not found."}, status=404)
+    else:
+        doctor, error_response = get_authenticated_doctor(request)
+        if error_response:
+            return error_response
+
+    previous_path = owned_photo_path(doctor.profile_picture_url, str(doctor.user.supabase_uid))
+    if request.method == "POST":
+        uploaded = request.FILES.get("photo")
+        if uploaded is None:
+            return Response({"error": "Choose a valid image file."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            path, public_url = upload_photo(uploaded, str(doctor.user.supabase_uid))
+        except DoctorPhotoError as error:
+            if error.code in {"invalid_size", "invalid_dimensions", "unsupported_image", "invalid_image"}:
+                return Response({"error": "Choose a valid JPEG, PNG, or WebP image no larger than 5 MiB."}, status=400)
+            return Response({"error": "Photo storage is temporarily unavailable. Try again later."}, status=503)
+        try:
+            doctor.profile_picture_url = public_url
+            doctor.save(update_fields=["profile_picture_url"])
+        except Exception:
+            try:
+                delete_photo(path, str(doctor.user.supabase_uid))
+            except DoctorPhotoError:
+                logger.error("A newly uploaded doctor photo needs storage reconciliation.")
+            return Response({"error": "The photo update could not be saved. Try again."}, status=503)
+        cleanup_pending = False
+        if previous_path and previous_path != path:
+            try:
+                delete_photo(previous_path, str(doctor.user.supabase_uid))
+            except DoctorPhotoError:
+                cleanup_pending = True
+                logger.warning("A replaced doctor photo needs storage reconciliation.")
+        return Response({"profile": {"profile_picture_url": public_url}, "cleanup_pending": cleanup_pending}, status=200)
+
+    doctor.profile_picture_url = ""
+    doctor.save(update_fields=["profile_picture_url"])
+    cleanup_pending = False
+    if previous_path:
+        try:
+            delete_photo(previous_path, str(doctor.user.supabase_uid))
+        except DoctorPhotoError:
+            cleanup_pending = True
+            logger.warning("A removed doctor photo needs storage reconciliation.")
+    return Response({"profile": {"profile_picture_url": ""}, "cleanup_pending": cleanup_pending}, status=200)
 
 
 @api_view(["GET"])
@@ -5130,8 +5376,19 @@ def public_healthcare_stories(request):
     search = request.query_params.get("search", "").strip()
     if search:
         stories = stories.filter(Q(title__icontains=search) | Q(description__icontains=search))
-    result = PublicHealthcareStorySerializer(stories[:50], many=True).data
-    return Response({"count": len(result), "results": result})
+    organization_name = request.query_params.get("organization", "").strip()
+    if organization_name:
+        stories = stories.filter(organization__name__icontains=organization_name)
+    pagination, pagination_error = page_window(request)
+    if pagination_error:
+        return pagination_error
+    page, page_size = pagination
+    count = stories.count()
+    start = (page - 1) * page_size
+    result = PublicHealthcareStorySerializer(stories.order_by("-published_at", "-pk")[start:start + page_size], many=True).data
+    return Response({"count": count, "page": page, "page_size": page_size,
+                     "has_next": start + page_size < count, "has_previous": page > 1 and start < count,
+                     "results": result})
 
 
 @never_cache

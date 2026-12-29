@@ -17,10 +17,11 @@ import VaultUpload from "./VaultUpload";
 type VaultDocument = {
   id: number; title: string; category: string; category_display: string; description: string;
   document_date: string; file_name: string; file_type: string; formatted_file_size: string;
-  created_at: string; doctor_name?: string; organization_name?: string;
+  created_at: string; doctor_name?: string; organization_name?: string; scan_status: "PENDING" | "CLEAN" | "QUARANTINED";
 };
 type TimelineItem = { id: string; type: string; date: string; title: string; provider: string; summary: string };
 const vaultPath = workspacePath("PATIENT", "vault");
+const scanLabels = { PENDING: "Security scan pending", CLEAN: "Security scan passed", QUARANTINED: "Unavailable after security review" };
 
 function VaultTimeline() {
   const timeline = usePatientResource<{ timeline: TimelineItem[] }>("/patient/health-timeline/");
@@ -71,6 +72,7 @@ function DocumentDetails({ id, onDismiss, onDownload, onPreview, onRemove }: {
         <dl className="patient-facts">{[
           ["Category", doc.category_display], ["Document date", displayDate(doc.document_date)],
           ["File name", doc.file_name], ["Size", doc.formatted_file_size], ["Uploaded", displayDate(doc.created_at, true)],
+          ["Security status", scanLabels[doc.scan_status] ?? "Security status unavailable"],
           ["Doctor", doc.doctor_name], ["Organization", doc.organization_name],
         ].filter(([, value]) => Boolean(value)).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         {previewUrl && doc && <section className="patient-vault-preview" aria-label={`Preview of ${doc.title}`}>
@@ -79,6 +81,7 @@ function DocumentDetails({ id, onDismiss, onDownload, onPreview, onRemove }: {
             : <iframe title={`Preview of ${doc.title}`} src={previewUrl} sandbox="" referrerPolicy="no-referrer" />}
           <p>This temporary preview is removed when it is closed or you leave this dialog.</p>
         </section>}
+        {doc.scan_status === "PENDING" && <Button variant="outline" busy={details.loading} onClick={details.reload}>Refresh scan status</Button>}
         <Feedback error={error} />
         <div className="patient-actions">{previewable && <Button variant="outline" busy={previewing} onClick={() => void preview(doc)}>{previewing ? "Opening preview…" : "Preview"}</Button>}
           <Button busy={downloading} onClick={() => void download(doc)}><Download size={17} aria-hidden />Download</Button>
@@ -225,7 +228,9 @@ function Documents({ selected, onSelect, onDismiss }: {
         return <li className="ds-card patient-document" key={doc.id}>
           <div className="patient-file-illustration"><Icon size={32} aria-hidden /><span>{type}</span></div>
           <div className="patient-document-info"><span className="patient-badge">{doc.category_display}</span>
-            <h3>{doc.title}</h3><p>{displayDate(doc.document_date)} · {doc.formatted_file_size}</p></div>
+            <h3>{doc.title}</h3><p>{displayDate(doc.document_date)} · {doc.formatted_file_size}</p>
+            <small className={doc.scan_status === "QUARANTINED" ? "patient-scan-state danger" : "patient-scan-state"}>
+              {scanLabels[doc.scan_status] ?? "Security status unavailable"}</small></div>
           <Button variant="outline" onClick={() => onSelect(String(doc.id))} aria-label={`View details for ${doc.title}`}>
             View details<ArrowUpRight size={16} aria-hidden /></Button>
         </li>;
@@ -239,8 +244,12 @@ function Documents({ selected, onSelect, onDismiss }: {
     {upload && <VaultUpload initialFile={upload.file} onDismiss={refresh => {
       setUpload(undefined);
       if (refresh) query.reload();
-    }} onComplete={() => {
-      setUpload(undefined); setMessage("Document uploaded to your Health Vault."); query.reload();
+    }} onComplete={scanStatus => {
+      setUpload(undefined);
+      setMessage(scanStatus === "CLEAN" ? "Upload received and security scan passed."
+        : scanStatus === "QUARANTINED" ? "Upload received but is unavailable after security review."
+        : "Upload received. Security scanning is pending; the document remains unavailable until it passes.");
+      query.reload();
     }} />}
     {selected && /^[1-9]\d*$/.test(selected) && !deleteTarget &&
       <DocumentDetails key={selected} id={selected} onDismiss={onDismiss} onDownload={download} onPreview={preview}

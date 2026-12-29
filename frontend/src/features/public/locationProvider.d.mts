@@ -1,5 +1,5 @@
 export type AddressSuggestion = {
-  label: string; city: string; state: string; postalCode: string; longitude: number; latitude: number;
+  label: string; locality: string; city: string; state: string; postalCode: string; longitude: number; latitude: number;
 };
 export function requestAddressSuggestions(
   query: string,

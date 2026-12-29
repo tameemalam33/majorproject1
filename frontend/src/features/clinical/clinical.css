@@ -70,6 +70,9 @@
 .clinical-facts dd { margin: .13rem 0 0; white-space: pre-wrap; }
 .clinical-list { padding: 0; list-style: none; margin: 0; display: grid; gap: .65rem; }
 .clinical-history > li { min-width: 0; padding: .6rem 0; }
+.doctor-public-preview { margin-top: 1rem; padding: 1rem; display: grid; gap: .65rem; }
+.doctor-public-preview h3, .doctor-public-preview p { margin: 0; }
+.doctor-preview-bio { white-space: pre-wrap; overflow-wrap: anywhere; }
 .clinical-history > li + li { border-top: 1px solid var(--border); }
 .clinical-history > li > p { font-size: .86rem; }
 .clinical-history summary { min-height: 44px; padding-block: .5rem; cursor: pointer; }

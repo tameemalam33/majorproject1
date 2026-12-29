@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 
 from django.db import IntegrityError, transaction
+from django.db.models import Prefetch
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.cache import never_cache
@@ -11,14 +12,14 @@ from rest_framework.response import Response
 
 from . import views
 from .clinical_services import active_clinician_memberships, doctor_appointments_in_active_organizations, log_audit_event
-from .models import Appointment, AuditLog, DoctorAvailability, DoctorAvailabilityException, DoctorProfile, Organization, User
+from .models import Appointment, AuditLog, DoctorAvailability, DoctorAvailabilityException, DoctorProfile, Organization, OrganizationMembership, User
 from .notifications import notify
 from .queue_models import InAppNotification
 from .queue_services import reset_queue_after_reschedule
 from .reception_services import receptionist_memberships
 from .scheduling import (
     ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, available_slots, doctor_appointment_data,
-    intersects, lock_schedule_accounts, organization_zone, parse_scheduling_date, parse_scheduling_time,
+    build_public_availability_context, intersects, lock_schedule_accounts, next_public_slot, organization_zone, parse_scheduling_date, parse_scheduling_time,
     require_available_slot, require_mutable_appointment, upcoming_appointments,
 )
 
@@ -117,6 +118,54 @@ def slot_response(request, patient=None):
 @permission_classes([AllowAny])
 def doctor_available_slots(request):
     return slot_response(request)
+
+
+@never_cache
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def public_next_available(request):
+    """Return the first slot produced by the same scheduler used for booking."""
+    raw_ids = request.data.get("doctor_ids") if isinstance(request.data, Mapping) else None
+    if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 12:
+        return error_response("Provide between 1 and 12 doctor IDs.")
+    try:
+        doctor_ids = list(dict.fromkeys(positive_id(value) for value in raw_ids))
+        days = positive_id(request.data.get("days", 7))
+        start_day_value = request.data.get("start_date")
+        start_day = parse_scheduling_date(start_day_value) if start_day_value else None
+    except (ValueError, TypeError):
+        return error_response("Provide valid doctor IDs, a date, and a search window.")
+    if days > 14:
+        return error_response("Search up to 14 days at a time.")
+
+    doctors = DoctorProfile.objects.filter(
+        pk__in=doctor_ids, is_verified=True, user__role=User.Role.DOCTOR, user__is_active=True,
+        user__organization_memberships__role=User.Role.DOCTOR,
+        user__organization_memberships__is_active=True,
+        user__organization_memberships__organization__verification_status=Organization.VerificationStatus.APPROVED,
+    ).select_related("user").prefetch_related(Prefetch(
+        "user__organization_memberships",
+        queryset=OrganizationMembership.objects.filter(
+            is_active=True, role=User.Role.DOCTOR,
+            organization__verification_status=Organization.VerificationStatus.APPROVED,
+        ).select_related("organization").order_by("organization__name", "organization_id"),
+        to_attr="public_availability_memberships",
+    )).distinct()
+    doctor_rows = list(doctors)
+    availability_context = build_public_availability_context(doctor_rows)
+    found = {doctor.pk: doctor for doctor in doctor_rows}
+    rows = []
+    for doctor_id in doctor_ids:
+        doctor = found.get(doctor_id)
+        next_available = None
+        if doctor is not None:
+            next_available = next_public_slot(
+                doctor, days=days, start_day=start_day,
+                memberships_queryset=doctor.user.public_availability_memberships,
+                context=availability_context,
+            )
+        rows.append({"doctor_id": doctor_id, "next_available": next_available})
+    return Response({"results": rows, "days": days})
 
 
 @never_cache

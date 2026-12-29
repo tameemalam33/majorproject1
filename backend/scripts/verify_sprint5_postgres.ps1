@@ -35,7 +35,7 @@ $results = [ordered]@{
     port = $null
     cluster_path = $clusterPath
     migration_from = "0016_sprint4_home_care"
-    migration_to = "0021_patientfavorite"
+    migration_to = "0022_public_discovery_indexes"
     migration_rehearsal = "not_run"
     owner_bootstrap = "not_run"
     migration_consistency = "not_run"
@@ -51,6 +51,8 @@ $results = [ordered]@{
     backend_errors = $null
     backend_skipped = $null
     backend_test_output = $null
+    synthetic_performance = "not_run"
+    synthetic_performance_output = $null
     cleanup = "not_run"
     failure = $null
 }
@@ -203,9 +205,9 @@ user = User.objects.create_user(username=username, email=username + "@example.in
 print("Synthetic pre-0017 platform owner created for migration rehearsal.")
 '@
     Invoke-DjangoCode -Code $seed | Out-Host
-    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0021_patientfavorite", "--noinput") `
+    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0022_public_discovery_indexes", "--noinput") `
         -WorkingDirectory $backendRoot -TimeoutSeconds 240 | Out-Host
-    Write-Output "Stage: migrations through 0021 applied."
+    Write-Output "Stage: migrations through 0022 applied."
     $verify = @'
 from core.models import PlatformGrant, PlatformSettings, User
 from core.platform_models import PlatformPermission
@@ -244,7 +246,7 @@ print("0017 owner bootstrap and settings singleton verified on synthetic data.")
     Set-Content -LiteralPath (Join-Path $evidenceRoot "django-check.txt") -Value $checkOutput -Encoding UTF8
     $results.django_check = "passed"
     $deployEnvNames = @(
-        "DJANGO_DEBUG", "DJANGO_SECRET_KEY", "ALLOWED_HOSTS", "CORS_ALLOWED_ORIGINS",
+        "DJANGO_DEBUG", "DJANGO_SECRET_KEY", "PUBLIC_APP_URL", "ALLOWED_HOSTS", "CORS_ALLOWED_ORIGINS",
         "CSRF_TRUSTED_ORIGINS", "SECURE_SSL_REDIRECT", "SESSION_COOKIE_SECURE",
         "CSRF_COOKIE_SECURE", "SECURE_HSTS_SECONDS", "SECURE_HSTS_INCLUDE_SUBDOMAINS",
         "SECURE_HSTS_PRELOAD", "DJANGO_TRUST_X_FORWARDED_PROTO"
@@ -254,6 +256,7 @@ print("0017 owner bootstrap and settings singleton verified on synthetic data.")
     try {
         $env:DJANGO_DEBUG = "False"
         $env:DJANGO_SECRET_KEY = "sprint5-isolated-deploy-check-" + ("K" * 64)
+        $env:PUBLIC_APP_URL = "https://app.mediqo-check.example.invalid"
         $env:ALLOWED_HOSTS = "mediqo-check.example.invalid"
         $env:CORS_ALLOWED_ORIGINS = "https://app.mediqo-check.example.invalid"
         $env:CSRF_TRUSTED_ORIGINS = "https://app.mediqo-check.example.invalid"
@@ -277,6 +280,21 @@ print("0017 owner bootstrap and settings singleton verified on synthetic data.")
     }
     Set-Content -LiteralPath (Join-Path $evidenceRoot "django-deploy-check.txt") -Value $deployOutput -Encoding UTF8
     $results.deployment_check = if ($deployOutput -match "(?m)^WARNINGS?:") { "completed_with_warnings" } else { "passed" }
+
+    $previousBenchmarkGuard = [Environment]::GetEnvironmentVariable("MEDIQO_SYNTHETIC_BENCHMARK", "Process")
+    try {
+        $env:MEDIQO_SYNTHETIC_BENCHMARK = "1"
+        $benchmarkOutput = Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("scripts/benchmark_public_discovery.py") `
+            -WorkingDirectory $backendRoot -TimeoutSeconds 240
+    } finally {
+        if ($null -eq $previousBenchmarkGuard) { [Environment]::SetEnvironmentVariable("MEDIQO_SYNTHETIC_BENCHMARK", $null, "Process") }
+        else { [Environment]::SetEnvironmentVariable("MEDIQO_SYNTHETIC_BENCHMARK", $previousBenchmarkGuard, "Process") }
+    }
+    $benchmarkPath = Join-Path $evidenceRoot "synthetic-discovery-performance.json"
+    Set-Content -LiteralPath $benchmarkPath -Value $benchmarkOutput -Encoding UTF8
+    $results.synthetic_performance = "passed"
+    $results.synthetic_performance_output = $benchmarkPath
+    Write-Output "Stage: rollback-only synthetic discovery performance measured."
 
     $testOutput = Join-Path $evidenceRoot "backend-tests.txt"
     $results.backend_test_exit_code = 0

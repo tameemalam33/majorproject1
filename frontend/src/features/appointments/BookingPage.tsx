@@ -2,6 +2,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { ArrowLeft, Building2, CalendarDays, CheckCircle2, Clock3, Stethoscope, UserRound } from "lucide-react";
 import { followLink, useLocation } from "../../app/navigation";
 import { ProtectedRequestError } from "../../lib/protectedResource";
+import { useUnsavedChanges } from "../../lib/useUnsavedChanges";
 import { Button } from "../../components/ui";
 import type { Doctor } from "../../LandingPage";
 import { Feedback, PatientHeader, PatientPanel } from "../patient/PatientUI";
@@ -30,6 +31,8 @@ export default function BookingPage({ doctor, onBack, onBookingSuccess }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState(false);
+  const [hasDraft, setHasDraft] = useState(false);
+  useUnsavedChanges(hasDraft && !success, "Your appointment form has unsaved details. Leave this page?");
   const actionSignal = useActionSignal();
   const inFlight = useRef(false);
   const organization = organizations.find(org => String(org.id) === organizationId);
@@ -64,6 +67,7 @@ export default function BookingPage({ doctor, onBack, onBookingSuccess }: {
         throw new Error("The request could not be confirmed. Check Appointments before retrying.");
       }
       setSuccess(true);
+      setHasDraft(false);
     } catch (failure) {
       if (signal.aborted) return;
       if (failure instanceof ProtectedRequestError && failure.status === 409) {
@@ -91,7 +95,7 @@ export default function BookingPage({ doctor, onBack, onBookingSuccess }: {
     <div><Button className="patient-back" variant="ghost" onClick={onBack}><ArrowLeft size={18} aria-hidden />Back to doctors</Button></div>
     <PatientHeader title="Book an appointment" description="Choose a hospital or clinic and request an available appointment time." />
     {!organizations.length ? <p className="patient-alert" role="status">This doctor has no approved hospital or clinic available for booking.</p>
-      : <form className="patient-booking" onSubmit={submit}>
+      : <form className="patient-booking" onSubmit={submit} onInput={() => setHasDraft(true)}>
         <div className="patient-stack">
           <PatientPanel title="Facility and time" icon={CalendarDays}>
             <div className="patient-form-grid patient-form">

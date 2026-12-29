@@ -29,8 +29,7 @@ export function AddressAutocomplete({ name, value = "", className = "ds-control"
     <input id={id} className={className} name={name} value={text} onChange={event => setText(event.target.value)}
       list={id + "-suggestions"} placeholder="City, locality or PIN code" autoComplete="off" aria-label={label} />
     <datalist id={id + "-suggestions"}>{options.map(option => <option key={option} value={option} />)}
-      {suggestions.map(item => <option key={item.label} value={item.label} />)}</datalist>
-    {unavailable && <small role="status">Address suggestions are unavailable. You can enter a location manually.</small>}
-    {!apiKey && <small>Enter a location manually. Optional address suggestions are not configured.</small>}
+      {suggestions.map(item => <option key={item.label} value={item.locality || item.city || item.postalCode} label={item.label} />)}</datalist>
+    {unavailable && <small role="status">Location suggestions are unavailable right now. Enter a city or locality to continue.</small>}
   </>;
 }

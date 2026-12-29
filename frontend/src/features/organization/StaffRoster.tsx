@@ -6,6 +6,7 @@ import { Button, Dialog } from "../../components/ui";
 import { protectedRequest, useProtectedResource } from "../../lib/protectedResource";
 import { Badge, ClinicalEmpty, ClinicalHeader, ClinicalResult, Feedback, Panel, useClinicalAction } from "../clinical/ClinicalUI";
 import { displayDate, displayTime } from "../patient/patientData";
+import { currentRosterState, rosterLocalDate } from "./rosterAvailability.mjs";
 
 type Member = { id: number; name: string; role: string };
 type Shift = {
@@ -40,6 +41,7 @@ export default function StaffRoster({ organization, role }: { organization: Orga
   const data = query.data;
   const rosterDays = data ? days(data.start_date, data.end_date) : [];
   const shifts = data?.shifts.filter(shift => !member || String(shift.staff_id) === member) ?? [];
+  const today = data ? rosterLocalDate(data.timezone) : "";
 
   return <div className="clinical-stack">
     <ClinicalHeader title={role === "RECEPTIONIST" ? "Staff availability" : "Staff roster"} description={organization.name}
@@ -58,6 +60,13 @@ export default function StaffRoster({ organization, role }: { organization: Orga
     <Panel title="Shifts" icon={CalendarDays}>
       <ClinicalResult {...query} label="Loading staff shifts…">
         {data && <><p>Facility time · {data.timezone}</p>
+          {rosterDays.includes(today) && <section className="ds-card roster-current-status" aria-label="Current scheduled staff status">
+            <h3>Current scheduled status</h3><p>Based on this facility’s roster and approved leave. This does not indicate live location or login activity.</p>
+            <ul className="clinical-list">{data.staff.filter(row => !member || String(row.id) === member).map(row => {
+              const state = currentRosterState(row.id, data.shifts, data.leave, data.timezone);
+              return <li key={row.id} className="clinical-titlebar"><strong>{row.name}</strong><Badge status={state} /></li>;
+            })}</ul>
+          </section>}
           <div className="clinical-cards clinical-stack">{rosterDays.map(day => {
             const entries = shifts.filter(item => item.date <= day && (item.end_date === item.date || item.end_time !== "00:00" ?
               item.end_date >= day : item.end_date > day));

@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowRight, Building2, CalendarDays, FileText, Heart, MapPin, Star, Stethoscope, UserRound } from "lucide-react";
+import { ArrowRight, BadgeCheck, Building2, CalendarDays, FileText, Heart, MapPin, Star, Stethoscope, UserRound } from "lucide-react";
 import { Button } from "../../components/ui";
 import { locationLabel, safeImageUrl, type Doctor, type Hospital, type Story } from "./data";
 import { PublicLink } from "./PublicLayout";
@@ -24,7 +24,7 @@ export function DoctorCard({ doctor, book, base = "", favorite = false, favorite
   return <article className="public-card ds-card doctor-card">
     <div className="public-card-identity">
       <PublicImage className="provider-avatar" url={doctor.profile_picture_url} fallback={<UserRound size={26} />} />
-      <div><p className="public-card-category">{doctor.specialization}</p><h2>{doctor.name}</h2></div>
+      <div><p className="public-card-category">{doctor.specialization}</p><h2>{doctor.name}{doctor.is_license_verified && <span className="verified-mark" title="Medical license verified by Mediqo"><BadgeCheck size={17} aria-label="Medical license verified" /></span>}</h2></div>
     </div>
     {doctor.qualification && <p>{doctor.qualification}</p>}
     <p className="public-card-rating" aria-label={doctor.rating_count ? `${doctor.rating_average} out of 5 from ${doctor.rating_count} reviews` : "Not yet rated"}>
@@ -34,9 +34,14 @@ export function DoctorCard({ doctor, book, base = "", favorite = false, favorite
     </p>
     <div className="public-card-facts">
       <span><Stethoscope size={16} aria-hidden="true" />{doctor.experience_years} {doctor.experience_years === 1 ? "year" : "years"} of experience</span>
+      <span className="provider-fee">₹{Number(doctor.consultation_fee).toLocaleString("en-IN")} consultation</span>
       {!!places.length && <span><MapPin size={16} aria-hidden="true" />{places.join(", ")}</span>}
       {distance !== undefined && <span>{distance < 1 ? `${Math.round(distance * 1000)} m` : `${distance.toFixed(1)} km`} straight-line</span>}
     </div>
+    {doctor.next_available && <p className="public-next-slot" role="status">
+      Next available: {new Intl.DateTimeFormat("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: doctor.next_available.timezone })
+        .format(new Date(doctor.next_available.scheduled_start))} · {doctor.next_available.organization_name}
+    </p>}
     {!!doctor.organizations?.length && <p className="public-card-facilities">{doctor.organizations.map(org => org.name).join(" · ")}</p>}
     <div className="public-card-actions">
       <PublicLink href={base + "/doctors/" + doctor.id} className="ds-button outline" aria-label={"View profile for " + doctor.name}>View profile</PublicLink>
@@ -55,7 +60,7 @@ export function HospitalCard({ hospital, base = "", favorite = false, favoriteBu
   const place = locationLabel(hospital.city, hospital.state);
   return <article className="public-card ds-card">
     <div className="public-card-identity"><span className="public-icon"><Building2 size={24} aria-hidden="true" /></span>
-      <div><p className="public-card-category">{hospital.type === "CLINIC" ? "Clinic" : "Hospital"}</p><h2>{hospital.name}</h2></div>
+      <div><p className="public-card-category">{hospital.type === "CLINIC" ? "Clinic" : "Hospital"}</p><h2>{hospital.name}{hospital.verification_status === "APPROVED" && <span className="verified-mark" title="Organization verified by Mediqo"><BadgeCheck size={17} aria-label="Organization verified" /></span>}</h2></div>
     </div>
     {place && <p className="public-card-facts"><span><MapPin size={16} aria-hidden="true" />{place}</span></p>}
     {distance !== undefined && <p className="public-card-facts">{distance < 1 ? `${Math.round(distance * 1000)} m` : `${distance.toFixed(1)} km`} straight-line</p>}

@@ -22,6 +22,12 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / ".env", override=False)
 
+# The doctor-photo API accepts at most a 5 MiB image plus multipart framing.
+# Keep Django's request cap just above that bound and spool larger uploads to
+# disk instead of holding the full multipart payload in memory.
+DATA_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv("DATA_UPLOAD_MAX_MEMORY_SIZE", str(6 * 1024 * 1024)))
+FILE_UPLOAD_MAX_MEMORY_SIZE = int(os.getenv("FILE_UPLOAD_MAX_MEMORY_SIZE", str(2 * 1024 * 1024)))
+
 
 def env_bool(name, default=False):
     value = os.getenv(name)

@@ -4,6 +4,7 @@ import { Button, Dialog } from "../../components/ui";
 import { protectedRequest, ProtectedRequestError, useActionSignal } from "../../lib/protectedResource";
 import { displayDate } from "../patient/patientData";
 import { Feedback, Panel } from "../clinical/ClinicalUI";
+import { useUnsavedChanges } from "../../lib/useUnsavedChanges";
 import { draftFields, emptyDraft, encounterApi, type ClinicalNote, type Draft, type DraftFields } from "../clinical/encounterData";
 
 function fieldsOf(draft: DraftFields) {
@@ -33,6 +34,7 @@ export default function ConsultationDraft({ appointmentId, organizationId, initi
   const finalized = completed || saved?.finalized === true;
   const version = saved?.version ?? 0;
   const dirty = draftFields.some(({ key }) => values[key].trim() !== (saved?.[key] ?? "").trim());
+  useUnsavedChanges(dirty && !finalized, "Your consultation draft has unsaved clinical changes. Leave this encounter?");
 
   const save = useCallback(async (fields: DraftFields) => {
     const signal = signalForEncounter();

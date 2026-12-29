@@ -2,9 +2,9 @@
 
 ## Current behavior
 
-Healthcare directory locality input supports manual entry and currently listed cities. Optional type-ahead is behind `VITE_GEOAPIFY_API_KEY`; without that setting it makes no external request and remains a manual field. The adapter sends only the directory location query, restricts results to India, debounces typing, cancels superseded requests, and falls back to manual entry on provider errors. Patient home addresses and clinical data are not passed to this adapter.
+Healthcare directory locality input supports manual entry and listed cities. Optional type-ahead is behind `VITE_GEOAPIFY_API_KEY`; without that setting it makes no external request and stays manual. The adapter limits results to India, returns locality/city/postcode labels, debounces typing, cancels superseded requests and falls back to manual entry on provider errors. No key is present in the current environment, so live coverage has not been verified. Patient home addresses and clinical data are not sent to this adapter.
 
-No map renderer or routing provider is configured. Organization coordinates already exist and may be used for local straight-line distance calculations. Home Care assignment and eligibility continue to use their existing server rules; proximity does not establish eligibility.
+Provider and facility directories have an opt-in list/map switch. The map embed loads only after the visitor selects Map and a provider with valid public coordinates. It uses the OpenStreetMap website's embed view with attribution. Directions open an OpenStreetMap route for the selected public destination; the Mediqo browser location is not inserted into that external link. OSM public map and route availability is best-effort and has no Mediqo SLA. Straight-line distance filtering is computed by the API across all eligible providers. Home Care assignment and eligibility continue to use their separate server rules; proximity does not establish eligibility.
 
 ## Provider evaluation
 
@@ -19,4 +19,4 @@ No map renderer or routing provider is configured. Organization coordinates alre
 
 Before enabling autocomplete, configure a Geoapify key whose allowed web origins are restricted to the Mediqo domains and local development origins. Monitor daily credits, preserve provider attribution, and validate the named Hyderabad localities with synthetic strings. A browser public key is visible by design; an unrestricted key must not be used.
 
-Before maps or directions are shown, select a tile and route provider, confirm its attribution/licensing and rate limits, and verify it does not receive patient identifiers or clinical information. A route distance must be labeled separately from straight-line distance. If provider service is absent or unavailable, typed addresses and the list view remain usable.
+Before enabling Geoapify, configure a key restricted to Mediqo web origins. Live map tiles and routes should be checked against current OSM usage requirements and expected traffic; use the list view if the public map service is unavailable. No patient identifiers, clinical information, or browser location are included in map or directions requests.

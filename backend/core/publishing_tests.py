@@ -1,7 +1,10 @@
 import datetime
 from unittest.mock import MagicMock, patch
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.test import TestCase
 from django.utils import timezone
+from datetime import time, timedelta
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -12,10 +15,12 @@ from core.models import (
     Department,
     DoctorProfile,
     DoctorAvailability,
+    Appointment,
     NurseProfile,
     HealthcareStory,
     AuditLog,
 )
+from core.patient_hub_models import AppointmentFeedback
 from core.platform_models import PlatformGrant, PlatformPermission
 
 
@@ -248,16 +253,114 @@ class PublicEcosystemAndPublishingTests(TestCase):
         OrganizationMembership.objects.create(
             organization=self.org_c, user=self.doctor_user, role=User.Role.DOCTOR, is_active=True,
         )
-        with self.assertNumQueries(3):
+        with self.assertNumQueries(4):
             doctors = self.client.get("/api/public/doctors/").data["results"]
         self.assertEqual([org["id"] for org in doctors[0]["organizations"]], [self.org_a.pk])
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(3):
             hospitals = self.client.get("/api/public/hospitals/").data["results"]
         by_id = {hospital["id"]: hospital for hospital in hospitals}
         self.assertEqual(by_id[self.org_a.pk]["departments"], ["Visible department"])
         self.assertEqual(by_id[self.org_a.pk]["doctor_count"], 1)
         self.assertEqual(by_id[self.org_b.pk]["doctor_count"], 0)
         self.assertNotIn(self.org_c.pk, by_id)
+
+    def test_public_directory_pagination_is_bounded_filtered_and_stable(self):
+        first = self.client.get("/api/public/doctors/?page=1&page_size=1&experience_min=1&sort=top-rated")
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        self.assertEqual(first.data["count"], 1)
+        self.assertEqual(first.data["page"], 1)
+        self.assertEqual(first.data["page_size"], 1)
+        self.assertFalse(first.data["has_next"])
+        self.assertEqual([row["id"] for row in first.data["results"]], [self.doctor_profile.pk])
+        self.assertTrue(first.data["results"][0]["is_license_verified"])
+        past_end = self.client.get("/api/public/doctors/?page=2&page_size=1")
+        self.assertEqual(past_end.data["results"], [])
+        self.assertEqual(past_end.data["count"], 1)
+        self.assertEqual(self.client.get("/api/public/doctors/?page=0").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get("/api/public/hospitals/?page_size=51").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get("/api/public/doctors/?min_rating=6").status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(self.client.get("/api/public/doctors/?organization=abc").status_code, status.HTTP_400_BAD_REQUEST)
+        hospitals = self.client.get("/api/public/hospitals/?page=1&page_size=1")
+        self.assertEqual(hospitals.data["count"], 2)
+        self.assertEqual(len(hospitals.data["results"]), 1)
+        self.assertEqual(hospitals.data["results"][0]["verification_status"], "APPROVED")
+        stories = self.client.get("/api/public/stories/?page=1&page_size=1")
+        self.assertEqual(stories.status_code, status.HTTP_200_OK)
+        self.assertEqual(stories.data["page_size"], 1)
+        self.assertLessEqual(len(stories.data["results"]), 1)
+
+    def test_postgres_rating_filter_sort_and_page_are_applied_before_serialization(self):
+        for index, scores in enumerate(((5, 5, 5), (4, 4, 4))):
+            appointment = Appointment.objects.create(
+                patient=self.patient_user, doctor=self.doctor_profile, organization=self.org_a,
+                appointment_date=timezone.localdate() - timedelta(days=index + 1), start_time=time(9 + index, 0),
+                end_time=time(9 + index, 30), patient_name="Synthetic Patient", patient_age=30,
+                patient_gender="UNSPECIFIED", patient_phone="", reason_for_visit="Synthetic completed visit",
+                status=Appointment.Status.COMPLETED,
+            )
+            AppointmentFeedback.objects.create(
+                appointment=appointment, service_rating=scores[0], waiting_rating=scores[1],
+                professionalism_rating=scores[2], comments="Synthetic only",
+            )
+        response = self.client.get("/api/public/doctors/?sort=top-rated&page=1&page_size=1&min_rating=4.4")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(len(response.data["results"]), 1)
+        row = response.data["results"][0]
+        self.assertEqual(row["rating_count"], 2)
+        self.assertAlmostEqual(row["rating_average"], 4.5)
+        self.assertIsNotNone(row["rating_score"])
+        self.assertEqual(self.client.get("/api/public/doctors/?min_rating=4.6").data["count"], 0)
+
+    def test_geo_distance_filter_and_sort_process_location_in_post_body(self):
+        self.org_a.latitude, self.org_a.longitude = 17.3850, 78.4867
+        self.org_a.save(update_fields=["latitude", "longitude"])
+        self.org_b.latitude, self.org_b.longitude = 18.0000, 79.0000
+        self.org_b.save(update_fields=["latitude", "longitude"])
+        response = self.client.post(
+            "/api/public/doctors/?page=1&page_size=12",
+            {"latitude": 17.385, "longitude": 78.4867, "radius_km": 5, "sort": "distance"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], self.doctor_profile.pk)
+        self.assertEqual(response.data["results"][0]["distance_km"], 0)
+        hospitals = self.client.post(
+            "/api/public/hospitals/?page=1&page_size=12",
+            {"latitude": 17.385, "longitude": 78.4867, "radius_km": 5, "sort": "distance"},
+            format="json",
+        )
+        self.assertEqual(hospitals.status_code, status.HTTP_200_OK)
+        self.assertEqual([row["id"] for row in hospitals.data["results"]], [self.org_a.pk])
+        self.assertEqual(self.client.post("/api/public/doctors/", {"latitude": 91, "longitude": 0}, format="json").status_code,
+                         status.HTTP_400_BAD_REQUEST)
+
+    def test_public_next_available_uses_real_scheduler_and_bounded_ids(self):
+        day = timezone.localdate() + timedelta(days=1)
+        DoctorAvailability.objects.create(
+            doctor=self.doctor_profile, organization=self.org_a, weekday=day.weekday(),
+            start_time=time(10, 0), end_time=time(11, 0), slot_duration_minutes=30, is_active=True,
+        )
+        with CaptureQueriesContext(connection) as query_log:
+            response = self.client.post("/api/public/next-available/", {
+                "doctor_ids": [self.doctor_profile.pk], "days": 1, "start_date": day.isoformat(),
+            }, format="json")
+        self.assertLessEqual(len(query_log), 15, "Public next-available lookup must remain a bounded bulk query.")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        slot = response.data["results"][0]["next_available"]
+        self.assertEqual(slot["organization_id"], self.org_a.pk)
+        self.assertEqual(slot["scheduled_start"][:10], day.isoformat())
+        self.assertEqual(slot["scheduled_start"][11:16], "10:00")
+        filtered = self.client.get("/api/public/doctors/?availability_within_days=7")
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        self.assertEqual(filtered.data["count"], 1)
+        self.assertEqual(filtered.data["results"][0]["next_available"]["organization_id"], self.org_a.pk)
+        self.assertEqual(self.client.get("/api/public/doctors/?availability_within_days=15").status_code,
+                         status.HTTP_400_BAD_REQUEST)
+        self.assertIsNone(self.client.post("/api/public/next-available/", {
+            "doctor_ids": [self.doctor_profile.pk], "days": 15,
+        }, format="json").data.get("results"))
 
     def test_public_profiles_require_an_eligible_doctor_membership(self):
         OrganizationMembership.objects.filter(organization=self.org_a, user=self.doctor_user).update(
@@ -304,6 +407,11 @@ class PublicEcosystemAndPublishingTests(TestCase):
         resp_detail = self.client.get(f"/api/public/stories/{self.published_story.id}/")
         self.assertEqual(resp_detail.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_detail.data["organization_name"], "Apollo Central Hospital")
+        by_organization = self.client.get(
+            "/api/public/stories/?organization=" + self.published_story.organization.name
+        )
+        self.assertEqual(by_organization.status_code, status.HTTP_200_OK)
+        self.assertEqual([row["id"] for row in by_organization.data["results"]], [self.published_story.id])
 
     # -------------------------------------------------------------------------
     # Test 4: Pending organization attempting to publish story — Denied (403)

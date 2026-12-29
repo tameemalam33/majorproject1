@@ -3,6 +3,7 @@ import { LockKeyhole, LogOut, Moon, Sun, UserRound } from "lucide-react";
 import { Button, Dialog } from "../../components/ui";
 import { Feedback, PatientHeader, PatientPanel, PatientResult } from "./PatientUI";
 import { patientRequest, useActionSignal, usePatientResource } from "./patientRequest";
+import { useUnsavedChanges } from "../../lib/useUnsavedChanges";
 
 type Profile = { full_name: string; email: string; phone_number: string; date_joined: string };
 type Theme = "light" | "dark";
@@ -16,6 +17,7 @@ function ProfileForm({ profile, onNameChange }: { profile: Profile; onNameChange
   const [error, setError] = useState("");
   const actionSignal = useActionSignal();
   const dirty = name.trim() !== saved.full_name || phone.trim() !== (saved.phone_number ?? "");
+  useUnsavedChanges(dirty, "Your account changes have not been saved. Leave this page?");
 
   async function save(event: FormEvent) {
     const signal = actionSignal();

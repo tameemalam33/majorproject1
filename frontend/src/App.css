@@ -1967,3 +1967,6 @@ button:disabled {
   background: #193529;
   color: #a9efbd;
 }
+.network-status { position: sticky; top: 0; z-index: 2000; padding: .7rem 1rem; text-align: center; font-weight: 650; }
+.network-status.offline { color: #fff; background: #8a2d12; }
+.network-status.restored { color: #113c28; background: #c9f3d8; }

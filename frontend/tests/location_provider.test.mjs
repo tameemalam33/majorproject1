@@ -21,7 +21,7 @@ test("Geoapify adapter requests India results and returns only safe place fields
   assert.match(requested.url, /filter=countrycode%3Ain/);
   assert.equal(requested.options.credentials, "omit");
   assert.equal(requested.options.cache, "no-store");
-  assert.deepEqual(rows, [{ label: "Ameerpet, Hyderabad, India", city: "Hyderabad", state: "Telangana",
+  assert.deepEqual(rows, [{ label: "Ameerpet, Hyderabad, India", locality: "Ameerpet", city: "Hyderabad", state: "Telangana",
     postalCode: "500016", longitude: 78.4483, latitude: 17.4375 }]);
 });
 

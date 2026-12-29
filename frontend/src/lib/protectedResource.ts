@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch } from "./api";
 import { sessionSnapshot } from "./session";
+import { emitSessionExpired } from "./authSessionSignals.mjs";
 
 export function responseError(body: { error?: unknown; fields?: unknown } | null, fallback: string) {
   const detail = body?.fields;
@@ -26,6 +27,7 @@ export async function protectedRequest<T>(path: string, options: RequestInit = {
   const body = await response.json().catch(() => null);
   options.signal?.throwIfAborted();
   if (!token || token !== sessionSnapshot()) throw new Error("Your session changed. Sign in again.");
+  if (typeof window !== "undefined") emitSessionExpired(response.status, window);
   if (!response.ok || body === null) {
     throw new ProtectedRequestError(responseError(body, "The service did not respond. Please try again."), response.status);
   }
