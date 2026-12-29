@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from .models import (
@@ -198,6 +198,74 @@ class SuperAdminWorkspaceTests(TestCase):
         self.assertEqual(identity.auth.admin.create_user.call_count, 1)
         identity.auth.admin.generate_link.assert_not_called()
         self.assertEqual(AuditLog.objects.filter(action="ORGANIZATION_ADMIN_PROVISION").count(), 1)
+
+    @patch("core.views.request_staff_setup_email", return_value=True)
+    @patch("core.views.get_supabase_admin_client")
+    def test_approved_organization_admin_setup_sync_and_scoped_workspace_operations(self, provider, setup_email):
+        application = self.application()
+        review = self.request("post", f"superadmin/organizations/{application.pk}/review/", {"action": "APPROVE"})
+        self.assertEqual(review.status_code, 200, review.data)
+        organization_id = review.data["organization_id"]
+        self.assertFalse(User.objects.filter(email__iexact=application.admin_email).exists())
+
+        identity = Mock()
+        identity.auth.admin.create_user.return_value.user.id = str(uuid4())
+        provider.return_value = identity
+        invitation = self.request("post", f"superadmin/organizations/{application.pk}/invite-admin/")
+        self.assertEqual(invitation.status_code, 201, invitation.data)
+        self.assertTrue(invitation.data["invitation_sent"])
+        admin = User.objects.get(email__iexact=application.admin_email)
+        self.assertEqual(admin.role, User.Role.ORGANIZATION_ADMIN)
+        self.assertFalse(admin.has_usable_password())
+        self.assertEqual(OrganizationMembership.objects.filter(
+            organization_id=organization_id, user=admin, role=User.Role.ORGANIZATION_ADMIN, is_active=True,
+        ).count(), 1)
+        setup_email.assert_called_once_with(application.admin_email)
+
+        profile = self.request("post", "profile/sync/", actor=admin)
+        self.assertEqual(profile.status_code, 200, profile.data)
+        self.assertEqual(profile.data["role"], User.Role.ORGANIZATION_ADMIN)
+        self.assertEqual(profile.data["organizations"], [{
+            "id": organization_id, "name": application.organization_name, "type": application.organization_type,
+            "city": application.city, "state": application.state, "role": User.Role.ORGANIZATION_ADMIN,
+            "verification_status": Organization.VerificationStatus.APPROVED, "is_active": True, "departments": [],
+        }])
+
+        dashboard = self.request("get", f"organization/{organization_id}/dashboard/", actor=admin)
+        self.assertEqual(dashboard.status_code, 200, dashboard.data)
+        department = self.request("post", f"organization/{organization_id}/departments/",
+                                  {"name": "Synthetic Cardiology"}, actor=admin)
+        self.assertEqual(department.status_code, 201, department.data)
+        for role, email in ((User.Role.DOCTOR, "new-doctor@example.test"), (User.Role.NURSE, "new-nurse@example.test")):
+            staff_invite = self.request("post", f"organization/{organization_id}/staff-invitations/",
+                                        {"email": email, "role": role}, actor=admin)
+            self.assertEqual(staff_invite.status_code, 201, staff_invite.data)
+            self.assertEqual(staff_invite.data["invitation"]["role"], role)
+
+        story = self.request("post", f"organization/{organization_id}/stories/", {
+            "title": "Synthetic community health story", "description": "Synthetic moderation test content.",
+            "category": "HEALTH_AWARENESS",
+        }, actor=admin)
+        self.assertEqual(story.status_code, 201, story.data)
+        submitted = self.request("patch", f"organization/{organization_id}/stories/{story.data['story']['id']}/", {
+            "expected_version": story.data["story"]["updated_at"], "status": "PENDING_REVIEW",
+        }, actor=admin)
+        self.assertEqual(submitted.status_code, 200, submitted.data)
+        self.assertEqual(submitted.data["story"]["status"], HealthcareStory.Status.PENDING_REVIEW)
+        self.assertEqual(User.objects.filter(email__iexact=application.admin_email).count(), 1)
+
+    @override_settings(PUBLIC_APP_URL="https://mediqo.example")
+    @patch.dict("os.environ", {"FRONTEND_INVITE_REDIRECT_URL": ""})
+    @patch("core.views.get_supabase_admin_client")
+    def test_admin_setup_email_falls_back_to_configured_public_app_origin(self, provider):
+        identity = Mock()
+        provider.return_value = identity
+        from .views import request_staff_setup_email
+
+        self.assertTrue(request_staff_setup_email("synthetic-admin@example.test"))
+        identity.auth.reset_password_for_email.assert_called_once_with(
+            "synthetic-admin@example.test", {"redirect_to": "https://mediqo.example/"},
+        )
 
     def test_story_queue_transfers_summary_and_detail_enforces_version(self):
         queue = self.request("get", "superadmin/stories/?status=PENDING_REVIEW&summary=1&page=1").json()["stories"]

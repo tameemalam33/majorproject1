@@ -3325,8 +3325,11 @@ def _appointment_person_search(prefix, query):
 def request_staff_setup_email(email, client=None):
     try:
         client = client if client is not None else get_supabase_admin_client()
+        redirect_url = os.getenv("FRONTEND_INVITE_REDIRECT_URL", "").strip()
+        if not redirect_url:
+            redirect_url = f"{settings.PUBLIC_APP_URL.rstrip('/')}/"
         client.auth.reset_password_for_email(
-            email, {"redirect_to": os.getenv("FRONTEND_INVITE_REDIRECT_URL", "http://localhost:5173/")},
+            email, {"redirect_to": redirect_url},
         )
         return True
     except Exception:
