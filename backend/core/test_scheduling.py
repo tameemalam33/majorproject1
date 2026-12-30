@@ -22,9 +22,11 @@ class SchedulingFixtures:
         self.patient = self.account("patient", User.Role.PATIENT)
         self.other_patient = self.account("other-patient", User.Role.PATIENT)
         self.admin = self.account("admin", User.Role.ORGANIZATION_ADMIN)
+        self.receptionist = self.account("receptionist", User.Role.RECEPTIONIST)
         self.east = self.organization("East", "Asia/Kolkata")
         self.west = self.organization("West", "UTC")
         OrganizationMembership.objects.create(user=self.admin, organization=self.east, role=self.admin.role)
+        OrganizationMembership.objects.create(user=self.receptionist, organization=self.east, role=self.receptionist.role)
         self.doctor = self.profile("doctor", self.east, self.west)
         self.other_doctor = self.profile("other-doctor", self.west)
         self.shift(self.doctor, self.east, time(9), time(12), breaks=[{"start_time": "10:00", "end_time": "10:15"}])
@@ -182,6 +184,10 @@ class SchedulingTests(SchedulingFixtures, TestCase):
             ("APPOINTMENT_CONFIRMED", self.patient.pk), ("APPOINTMENT_CANCELLED", self.doctor.user_id),
             ("QUEUE_CHANGED", self.doctor.user_id),
             ("APPOINTMENT_RESCHEDULED", self.patient.pk), ("APPOINTMENT_RESCHEDULED", self.doctor.user_id),
+            ("QUEUE_CHANGED", self.admin.pk), ("QUEUE_CHANGED", self.admin.pk),
+            ("QUEUE_CHANGED", self.admin.pk), ("QUEUE_CHANGED", self.admin.pk),
+            ("QUEUE_CHANGED", self.receptionist.pk), ("QUEUE_CHANGED", self.receptionist.pk),
+            ("QUEUE_CHANGED", self.receptionist.pk), ("QUEUE_CHANGED", self.receptionist.pk),
         ])
         self.assertEqual(AuditLog.objects.filter(action=AuditLog.Action.APPOINTMENT_RESCHEDULE).count(), 1)
         self.assertEqual(AuditLog.objects.filter(action=AuditLog.Action.APPOINTMENT_CANCEL).count(), 1)
@@ -193,6 +199,10 @@ class SchedulingTests(SchedulingFixtures, TestCase):
         request_notice = InAppNotification.objects.get(recipient_id=self.doctor.user_id, subject_id=first_id)
         self.assertEqual(request_notice.kind, InAppNotification.Kind.QUEUE_CHANGED)
         self.assertTrue(request_notice.event_key.startswith("appointment-requested:"))
+        for recipient in (self.admin, self.receptionist):
+            operation_notice = InAppNotification.objects.get(recipient=recipient, subject_id=first_id)
+            self.assertEqual(operation_notice.kind, InAppNotification.Kind.QUEUE_CHANGED)
+            self.assertTrue(operation_notice.event_key.startswith("appointment-requested:"))
 
         rejected = self.client.post(
             f"/api/doctor/appointments/{first_id}/decision/", {"action": "REJECT", "organization_id": self.east.pk},
@@ -203,6 +213,10 @@ class SchedulingTests(SchedulingFixtures, TestCase):
             recipient_id=self.patient.pk, subject_id=first_id, event_key__startswith="appointment-rejected:",
         )
         self.assertEqual(rejection_notice.kind, InAppNotification.Kind.QUEUE_CHANGED)
+        for recipient in (self.admin, self.receptionist):
+            self.assertTrue(InAppNotification.objects.filter(
+                recipient=recipient, subject_id=first_id, event_key__startswith="appointment-rejected:",
+            ).exists())
 
         second = self.book(self.patient, self.doctor, self.east, "09:30")
         self.assertEqual(second.status_code, 201, second.data)
@@ -222,6 +236,10 @@ class SchedulingTests(SchedulingFixtures, TestCase):
             recipient_id=self.patient.pk, subject_id=second_id, event_key__startswith="appointment-completed:",
         )
         self.assertEqual(completion_notice.kind, InAppNotification.Kind.QUEUE_CHANGED)
+        for recipient in (self.admin, self.receptionist):
+            self.assertTrue(InAppNotification.objects.filter(
+                recipient=recipient, subject_id=second_id, event_key__startswith="appointment-completed:",
+            ).exists())
 
     def test_slot_revalidation_rejects_elapsed_stale_and_overlapping_instants(self):
         stale = self.book(self.patient, self.doctor, self.east, "09:00", scheduled_start=f"{self.day}T09:00:00Z")

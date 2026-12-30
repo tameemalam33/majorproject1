@@ -75,6 +75,20 @@
   transition: background-color var(--time-fast), color var(--time-fast);
 }
 .workspace-links svg { flex-shrink: 0; }
+.workspace-notification-count {
+  display: inline-grid;
+  min-width: 1.35rem;
+  height: 1.35rem;
+  margin-inline-start: auto;
+  padding-inline: .25rem;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  color: var(--surface);
+  background: var(--action);
+  font-size: .7rem;
+  font-weight: 800;
+  line-height: 1;
+}
 .workspace-links a:hover, .workspace-account-panel a:hover { background: var(--surface-hover); color: var(--text); }
 .workspace-links a[aria-current="page"] { color: var(--action); background: var(--accent-soft); }
 .workspace-collapse { margin-top: auto; }

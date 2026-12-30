@@ -1,9 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ShieldAlert } from "lucide-react";
+import { useLocation } from "../../app/navigation";
 import { useClinicalAction } from "../clinical/ClinicalUI";
 import { Button } from "../../components/ui";
 import { protectedRequest, useProtectedResource } from "../../lib/protectedResource";
 import { enumLabel, adminDate } from "./adminData";
+import { idFromQuery } from "../clinical/clinicalData";
 import { FactGrid, Header, Panel, ResourceState } from "./AdminUI";
 
 interface CaseRow {
@@ -33,6 +35,8 @@ const priorities = ["ROUTINE", "HIGH", "URGENT"];
 const statuses = ["OPEN", "INVESTIGATING", "AWAITING_ORGANIZATION", "ESCALATED", "RESOLVED"];
 
 export default function PlatformCases({ accountId }: { accountId: number }) {
+  const location = useLocation();
+  const requestedCaseId = idFromQuery(new URL(location, window.location.origin).searchParams.get("case"));
   const [status, setStatus] = useState("");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<CaseDetail>();
@@ -42,6 +46,18 @@ export default function PlatformCases({ accountId }: { accountId: number }) {
   const complaints = useProtectedResource<ComplaintQueue>("/superadmin/complaints/");
   const action = useClinicalAction();
   const [notice, setNotice] = useState("");
+  const [deepLinkError, setDeepLinkError] = useState<{ id: number; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!requestedCaseId) return;
+    const controller = new AbortController();
+    void protectedRequest<{ case: CaseDetail }>(`/superadmin/cases/${requestedCaseId}/`, { signal: controller.signal })
+      .then(result => { if (result.case?.id === requestedCaseId) setSelected(result.case); })
+      .catch(error => { if (!controller.signal.aborted) setDeepLinkError({
+        id: requestedCaseId, message: error instanceof Error ? error.message : "This case is unavailable.",
+      }); });
+    return () => controller.abort();
+  }, [requestedCaseId]);
 
   async function openCase(id: number) {
     await action.run(async signal => protectedRequest<{ case: CaseDetail }>(`/superadmin/cases/${id}/`, { signal }), result => {
@@ -188,5 +204,6 @@ export default function PlatformCases({ accountId }: { accountId: number }) {
       </li>)}</ul>
     </Panel>}
     {notice && <p role="status">{notice}</p>}{action.error && <p role="alert">{action.error}</p>}
+    {deepLinkError && deepLinkError.id === requestedCaseId && <p role="alert">{deepLinkError.message}</p>}
   </div>;
 }

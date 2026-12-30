@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { CalendarDays, Search } from "lucide-react";
+import { useLocation } from "../../app/navigation";
 import { Button } from "../../components/ui";
 import { useProtectedResource } from "../../lib/protectedResource";
 import { displayDate, displayTime } from "../patient/patientData";
@@ -17,10 +18,13 @@ const statuses = ["PENDING", "CONFIRMED", "COMPLETED", "CANCELLED", "REJECTED"];
 const emptyFilters = { search: "", status: "", date: "" };
 
 export default function AppointmentManagement({ organizationId }: { organizationId: number }) {
+  const location = useLocation();
+  const selectedAppointment = new URL(location, window.location.origin).searchParams.get("appointment");
   const [draft, setDraft] = useState(emptyFilters);
   const [filters, setFilters] = useState(emptyFilters);
   const [page, setPage] = useState(1);
   const query = new URLSearchParams({ view: "operations" });
+  if (selectedAppointment && /^[1-9]\d*$/.test(selectedAppointment)) query.set("appointment", selectedAppointment);
   for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
   if (page > 1) query.set("page", String(page));
   const resource = useProtectedResource<{ appointments: Appointment[]; total: number; page: number; has_next: boolean }>(

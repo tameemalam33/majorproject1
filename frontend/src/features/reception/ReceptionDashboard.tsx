@@ -1,5 +1,6 @@
 import { lazy, useState, type FormEvent } from "react";
 import { CalendarDays, ClipboardCheck, Clock3, ShieldCheck } from "lucide-react";
+import { useLocation } from "../../app/navigation";
 import type { OrganizationSummary } from "../../app/useAccount";
 import { workspacePath } from "../../app/routes";
 import { Button, Dialog, WorkspaceToast } from "../../components/ui";
@@ -41,6 +42,8 @@ export default function ReceptionDashboard({ organization, section, email, theme
 }
 
 function ReceptionVisits({ organization, section }: { organization: OrganizationSummary; section: string }) {
+  const location = useLocation();
+  const selectedAppointment = new URL(location, window.location.origin).searchParams.get("appointment");
   const [date, setDate] = useState("");
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState<Visit | "new">();
@@ -49,6 +52,7 @@ function ReceptionVisits({ organization, section }: { organization: Organization
   const desk = `/reception/${organization.id}`;
   const params = new URLSearchParams({ page: String(page) });
   if (date) params.set("date", date);
+  if (selectedAppointment && /^[1-9]\d*$/.test(selectedAppointment)) params.set("appointment", selectedAppointment);
   const isQueue = section === "check-in";
   if (isQueue) params.set("status", "CONFIRMED");
   const query = useProtectedResource<Visits>(desk + "/appointments/?" + params);

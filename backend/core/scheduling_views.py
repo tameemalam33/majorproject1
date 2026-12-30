@@ -13,7 +13,7 @@ from rest_framework.response import Response
 from . import views
 from .clinical_services import active_clinician_memberships, doctor_appointments_in_active_organizations, log_audit_event
 from .models import Appointment, AuditLog, DoctorAvailability, DoctorAvailabilityException, DoctorProfile, Organization, OrganizationMembership, User
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .queue_models import InAppNotification
 from .queue_services import reset_queue_after_reschedule
 from .reception_services import receptionist_memberships
@@ -263,6 +263,10 @@ def book_for_patient(request, patient, data, *, receptionist=None):
                 doctor.user_id, InAppNotification.Kind.QUEUE_CHANGED, appointment.pk,
                 f"appointment-requested:{appointment.updated_at.isoformat()}",
             )
+            notify_organization_operations(
+                appointment, f"appointment-requested:{appointment.updated_at.isoformat()}",
+                exclude_user_id=receptionist.pk if receptionist else None,
+            )
             if receptionist:
                 log_audit_event(
                     action=AuditLog.Action.APPOINTMENT_BOOK, actor=receptionist, organization=organization,
@@ -365,6 +369,10 @@ def appointment_reschedule(request, appointment_id):
                 kind = InAppNotification.Kind.APPOINTMENT_RESCHEDULED
                 for recipient_id in (patient_id, doctor_user_id):
                     notify(recipient_id, kind, appointment.pk, appointment.updated_at.isoformat())
+                notify_organization_operations(
+                    appointment, f"appointment-rescheduled:{appointment.updated_at.isoformat()}",
+                    exclude_user_id=current_actor.pk,
+                )
                 log_audit_event(
                     action=AuditLog.Action.APPOINTMENT_RESCHEDULE, actor=current_actor,
                     organization=appointment.organization, target_model="Appointment", target_id=appointment.pk,

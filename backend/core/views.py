@@ -84,7 +84,7 @@ from .vault_services import (
 )
 from .publishing_services import publication_error, visible_healthcare_stories
 from .doctor_photo_storage import DoctorPhotoError, delete_photo, owned_photo_path, upload_photo
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .supabase_client import create_supabase_client
 from .vault_storage import (
     RETRY_DELAY, VaultStorageError, mark_storage_failure, open_vault_object,
@@ -101,7 +101,6 @@ from .clinical_services import (
     records_in_care_encounters,
 )
 from .platform_access import PlatformPermission, require_platform
-from .notifications import notify
 from .queue_models import InAppNotification
 from .scheduling import (
     ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, build_public_availability_context, doctor_appointment_data, next_public_slot,
@@ -1504,6 +1503,12 @@ def doctor_appointment_decision(request, appointment_id):
                         patient_id, kind.QUEUE_CHANGED, appointment.pk,
                         f"{event}:{appointment.updated_at.isoformat()}",
                     )
+                operation = {
+                    "ACCEPT": "appointment-confirmed", "REJECT": "appointment-rejected",
+                    "COMPLETE": "appointment-completed",
+                }.get(action)
+                if operation:
+                    notify_organization_operations(appointment, f"{operation}:{appointment.updated_at.isoformat()}")
 
     except SchedulingError as error:
         return Response({"error": str(error)}, status=error.status)
@@ -3212,6 +3217,12 @@ def organization_appointments(request, organization_id):
         "doctor__user__username", "appointment_date", "start_time", "end_time", "visit_type", "status", "created_at",
         "schedule_timezone", "scheduled_start", "scheduled_end",
     ).order_by("-appointment_date", "-start_time", "-id")
+
+    requested_appointment = request.query_params.get("appointment")
+    if requested_appointment:
+        if not requested_appointment.isascii() or not requested_appointment.isdecimal() or int(requested_appointment) < 1:
+            return Response({"error": "Appointment ID must be a valid number."}, status=400)
+        appointments = appointments.filter(pk=int(requested_appointment))
 
     operations_view = request.query_params.get("view") == "operations"
 

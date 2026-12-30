@@ -5,7 +5,7 @@ from django.utils import timezone
 
 from .clinical_services import active_clinician_memberships, log_audit_event, nurse_assigned_tasks
 from .models import Appointment, AuditLog, NurseProfile, Organization, PatientVitals, User
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .queue_models import EncounterQueue, InAppNotification
 from .reception_services import receptionist_memberships
 
@@ -131,4 +131,5 @@ def apply_queue_transition(request, appointment, actor, action):
     )
     for recipient_id in {appointment.patient_id, appointment.doctor.user_id} - {actor.pk}:
         notify(recipient_id, InAppNotification.Kind.QUEUE_CHANGED, appointment.pk, queue.version)
+    notify_organization_operations(appointment, f"queue:{queue.version}", exclude_user_id=actor.pk)
     return queue_payload(appointment, actor.role)

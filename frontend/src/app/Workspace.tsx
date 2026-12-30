@@ -8,6 +8,7 @@ import { Button } from "../components/ui";
 import { BrandLogo } from "../components/BrandLogo";
 import { followLink } from "./navigation";
 import { accessibleWorkspaceSections, patientNavigation, workspaces, workspacePath, type Role } from "./routes";
+import { useProtectedResource } from "../lib/protectedResource";
 
 const icons = {
   overview: LayoutDashboard, doctors: Stethoscope, hospitals: Building2,
@@ -30,6 +31,17 @@ const icons = {
 function WorkspaceBrand() {
   return <a className="workspace-brand" href="/" onClick={event => followLink(event)} aria-label="Mediqo home">
     <BrandLogo className="workspace-brand-mark" /><strong>Mediqo</strong>
+  </a>;
+}
+
+function NotificationNavigationLink({ href, active, close }: { href: string; active: boolean; close?: () => void }) {
+  const resource = useProtectedResource<{ unread_count: number }>("/notifications/?summary=true");
+  const count = resource.data?.unread_count ?? 0;
+  return <a href={href} aria-current={active ? "page" : undefined}
+    aria-label={count ? `Notifications, ${count} unread` : "Notifications"}
+    onClick={event => followLink(event, close)}>
+    <Bell size={19} aria-hidden="true" /><span>Notifications</span>
+    {count > 0 && <span className="workspace-notification-count" aria-hidden="true">{count > 99 ? "99+" : count}</span>}
   </a>;
 }
 
@@ -83,6 +95,8 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
         if (!visibleSections.includes(id)) return null;
         const label = sections[id];
         const Icon = icons[id as keyof typeof icons];
+        if (id === "notifications") return <NotificationNavigationLink key={id}
+          href={workspacePath(role, id, organizationId)} active={id === section} close={close} />;
         return (
           <a key={id} href={workspacePath(role, id, organizationId)} title={label}
             aria-current={id === section ? "page" : undefined}
@@ -116,7 +130,7 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
           </Button>
           <div className="workspace-location"><span>{workspace.label}</span><strong>{sections[section] ?? "Book an appointment"}</strong></div>
           <a className="workspace-website-link" href="/" aria-label="Visit Mediqo website" onClick={event => followLink(event)}>
-            <Globe2 size={17} aria-hidden="true" /><span>Visit website</span>
+            <Globe2 size={17} aria-hidden="true" /><span>Explore Mediqo</span>
           </a>
           <Button variant="ghost" icon className="workspace-theme-toggle" onClick={onToggleTheme}
             aria-label={theme === "dark" ? "Use light theme" : "Use dark theme"}>
@@ -136,7 +150,8 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
             </summary>
             <div className="workspace-account-panel ds-card">
               <p>{name}</p>
-              <a href="/" onClick={event => followLink(event)}>Back to website</a>
+              <a href={workspacePath(role, "overview", organizationId)} onClick={event => followLink(event)}>My Workspace</a>
+              <a href="/" onClick={event => followLink(event)}>Explore Mediqo</a>
               <Button variant="destructive" onClick={onLogout}>Log out</Button>
             </div>
           </details>

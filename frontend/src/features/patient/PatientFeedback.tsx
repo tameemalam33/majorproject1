@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ClipboardList, MessageSquare } from "lucide-react";
+import { useLocation } from "../../app/navigation";
 import { Button, Dialog, WorkspaceToast } from "../../components/ui";
 import { protectedRequest, useProtectedResource } from "../../lib/protectedResource";
 import { Badge, ClinicalEmpty, ClinicalHeader, ClinicalResult, FactGrid, Feedback, Panel, useClinicalAction } from "../clinical/ClinicalUI";
@@ -39,12 +40,21 @@ export function ComplaintDetails({ row }: { row: Complaint }) {
 }
 
 export default function PatientFeedback() {
+  const location = useLocation();
+  const complaintValue = new URL(location, window.location.origin).searchParams.get("complaint");
+  const complaintId = complaintValue && /^[1-9]\d*$/.test(complaintValue) ? Number(complaintValue) : undefined;
   const feedback = useProtectedResource<{ feedback: Rating[]; eligible_appointments: Visit[] }>(feedbackPath);
   const complaints = useProtectedResource<{ complaints: Complaint[]; appointments: Visit[] }>(complaintsPath);
   const [mode, setMode] = useState<"rating" | "complaint">();
   const [selectedVisit, setSelectedVisit] = useState<number>();
   const [message, setMessage] = useState("");
   const action = useClinicalAction();
+
+  useEffect(() => {
+    if (complaintId && complaints.data?.complaints.some(row => row.id === complaintId)) {
+      document.getElementById(`patient-complaint-${complaintId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [complaintId, complaints.data]);
 
   function close() { setMode(undefined); setSelectedVisit(undefined); action.setError(""); }
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -75,7 +85,7 @@ export default function PatientFeedback() {
     <Panel title="Private complaints" icon={MessageSquare} action={<Button variant="outline" disabled={!complaints.data?.appointments.length}
       onClick={() => setMode("complaint")}>Submit a complaint</Button>}>
       <ClinicalResult {...complaints} label="Loading complaints…">
-        {complaints.data?.complaints.length ? <ul className="clinical-list clinical-history">{complaints.data.complaints.map(row => <li key={row.id}>
+        {complaints.data?.complaints.length ? <ul className="clinical-list clinical-history">{complaints.data.complaints.map(row => <li id={`patient-complaint-${row.id}`} key={row.id}>
           <ComplaintDetails row={row} />
         </li>)}</ul> : <ClinicalEmpty title="No complaints submitted" />}
       </ClinicalResult>

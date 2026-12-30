@@ -79,7 +79,7 @@ export function PublicLayout({ theme, role, profileName, workspaceHref, onLogout
   </nav>;
   const actions = (onNavigate?: () => void) => <div className="public-actions">
     {role ? <>
-      <PublicLink href={workspaceHref ?? workspacePath(role)} onNavigate={onNavigate} className="ds-button primary">Open workspace</PublicLink>
+      <PublicLink href={workspaceHref ?? workspacePath(role)} onNavigate={onNavigate} className="ds-button primary">My Workspace</PublicLink>
       <details className="public-account">
         <summary aria-label="Profile and account actions">
           <span className="public-account-avatar" aria-hidden="true"><UserRound size={17} /></span>
@@ -87,7 +87,7 @@ export function PublicLayout({ theme, role, profileName, workspaceHref, onLogout
         </summary>
         <div className="public-account-panel ds-card">
           <p>{profileName || "Signed in to Mediqo"}</p>
-          <PublicLink href={workspaceHref ?? workspacePath(role)} onNavigate={onNavigate}>Return to workspace</PublicLink>
+          <PublicLink href={workspaceHref ?? workspacePath(role)} onNavigate={onNavigate}>My Workspace</PublicLink>
           {onLogout && <Button variant="destructive" onClick={() => { onNavigate?.(); onLogout(); }}>Log out</Button>}
         </div>
       </details>

@@ -135,6 +135,7 @@ class NotificationQuery(serializers.Serializer):
     before = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
     unread = serializers.BooleanField(default=False)
     filter = serializers.ChoiceField(choices=("all", "read", "unread"), required=False)
+    summary = serializers.BooleanField(default=False)
 
 
 class NotificationRead(serializers.Serializer):
@@ -160,6 +161,8 @@ def notifications(request):
         return invalid_clinical_payload(query)
     filters = query.validated_data
     unread = records.filter(read_at__isnull=True).count()
+    if filters["summary"]:
+        return Response({"notifications": [], "unread_count": unread, "has_more": False})
     if filters.get("filter") == "read":
         records = records.filter(read_at__isnull=False)
     elif filters.get("filter") == "unread" or ("filter" not in filters and filters.get("unread")):
@@ -167,7 +170,52 @@ def notifications(request):
     if "before" in filters:
         records = records.filter(pk__lt=filters["before"])
     rows = list(records.order_by("-pk").values("id", "kind", "subject_id", "event_key", "created_at", "read_at")[:31])
-    return Response({"notifications": rows[:30], "unread_count": unread, "has_more": len(rows) > 30})
+    has_more = len(rows) > 30
+    rows = rows[:30]
+    appointment_kinds = {
+        InAppNotification.Kind.APPOINTMENT_CONFIRMED, InAppNotification.Kind.APPOINTMENT_CANCELLED,
+        InAppNotification.Kind.APPOINTMENT_RESCHEDULED, InAppNotification.Kind.QUEUE_CHANGED,
+        InAppNotification.Kind.TASK_ASSIGNED, InAppNotification.Kind.TASK_COMPLETED,
+        InAppNotification.Kind.PRESCRIPTION_ISSUED, InAppNotification.Kind.FOLLOW_UP,
+        InAppNotification.Kind.CLINICAL_MESSAGE, InAppNotification.Kind.MEDICAL_RECORD_UPDATED,
+    }
+    appointment_ids = {row["subject_id"] for row in rows if row["kind"] in appointment_kinds}
+    if user.role == User.Role.PATIENT:
+        appointments = Appointment.objects.filter(patient_id=user.pk, pk__in=appointment_ids)
+    else:
+        from .models import OrganizationMembership
+        organization_ids = OrganizationMembership.objects.filter(
+            user_id=user.pk, role=user.role, is_active=True,
+        ).values("organization_id")
+        appointments = Appointment.objects.filter(organization_id__in=organization_ids, pk__in=appointment_ids)
+    organization_by_appointment = dict(appointments.values_list("pk", "organization_id"))
+    home_visit_kinds = {
+        InAppNotification.Kind.HOME_CARE_UPDATE, InAppNotification.Kind.HOME_CARE_ESCALATION,
+        InAppNotification.Kind.HOME_CARE_REMINDER,
+    }
+    home_visit_ids = {row["subject_id"] for row in rows if row["kind"] in home_visit_kinds}
+    plan_ids = {row["subject_id"] for row in rows if row["kind"] == InAppNotification.Kind.HOME_CARE_PLAN}
+    if home_visit_ids or plan_ids:
+        from .homecare_models import HomeCareVisit
+        from .home_recurring_models import HomeCarePlan
+        if user.role == User.Role.PATIENT:
+            home_visits = HomeCareVisit.objects.filter(patient_id=user.pk)
+            home_plans = HomeCarePlan.objects.filter(source_visit__patient_id=user.pk)
+        else:
+            home_visits = HomeCareVisit.objects.filter(organization_id__in=organization_ids)
+            home_plans = HomeCarePlan.objects.filter(source_visit__organization_id__in=organization_ids)
+        organization_by_home_visit = dict(home_visits.filter(pk__in=home_visit_ids).values_list("pk", "organization_id"))
+        organization_by_plan = dict(home_plans.filter(pk__in=plan_ids).values_list("pk", "source_visit__organization_id"))
+        organization_by_subject = {**organization_by_home_visit, **organization_by_plan}
+    else:
+        organization_by_subject = {}
+    for row in rows:
+        organization_id = organization_by_appointment.get(row["subject_id"])
+        if organization_id is None:
+            organization_id = organization_by_subject.get(row["subject_id"])
+        if organization_id is not None:
+            row["organization_id"] = organization_id
+    return Response({"notifications": rows, "unread_count": unread, "has_more": has_more})
 
 
 @never_cache

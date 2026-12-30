@@ -2,6 +2,7 @@ import { deepEqual, equal, throws } from "node:assert/strict";
 import { test } from "node:test";
 import { readRoute } from "../src/app/routes.ts";
 import { appointmentActions, clinicalHref, hasCareEncounter, idFromQuery, scopedApi, vitalMeasurements } from "../src/features/clinical/clinicalData.ts";
+import { notificationDetailQuery, notificationSection } from "../src/features/clinical/notificationDestination.mjs";
 
 test("clinician routes preserve facility context and legacy addresses", () => {
   deepEqual(readRoute(clinicalHref("DOCTOR", "records", 23, { patient: 4, appointment: 18 })), {
@@ -41,4 +42,15 @@ test("vitals retain entered measurements and omit blank or unsupported fields", 
   throws(() => vitalMeasurements(new Map()), /at least one measurement/);
   throws(() => vitalMeasurements(new Map([["oxygen_saturation", "105"]])), /between 50 and 100/);
   throws(() => vitalMeasurements(new Map([["systolic_bp", "110"], ["diastolic_bp", "110"]])), /must be lower/);
+});
+
+test("notifications route to role-specific records and preserve appointment/task context", () => {
+  equal(notificationSection("PLATFORM_CASE_UPDATE", "SUPER_ADMIN"), "cases");
+  equal(notificationSection("HOME_CARE_UPDATE", "SUPER_ADMIN"), "home-care");
+  equal(notificationDetailQuery("QUEUE_CHANGED", "DOCTOR", 72, "appointment-requested:v1"), "appointment=72");
+  equal(notificationDetailQuery("TASK_ASSIGNED", "NURSE", 72, "18:assigned"), "task=18");
+  equal(notificationDetailQuery("PLATFORM_CASE_UPDATE", "SUPER_ADMIN", 9, "2"), "case=9");
+  equal(notificationDetailQuery("COMPLAINT_UPDATED", "PATIENT", 14, "3"), "complaint=14");
+  equal(notificationDetailQuery("PRESCRIPTION_ISSUED", "PATIENT", 72, "44"), "prescription=44");
+  equal(notificationDetailQuery("TASK_ASSIGNED", "NURSE", 72, "bad:assigned"), "");
 });
