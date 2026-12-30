@@ -69,7 +69,9 @@ class OrganizationOperationsTests(TestCase):
         })
 
     def identity(self, email, uid=None, *, confirmed=True):
-        return SimpleNamespace(id=str(uid or uuid4()), email=email, email_confirmed_at=self.now if confirmed else None)
+        return SimpleNamespace(
+            id=str(uid or uuid4()), email=email, email_confirmed_at=self.now if confirmed else None, user_metadata={},
+        )
 
     def test_invitations_require_confirmed_identity_and_remain_single_use(self):
         invite = self.invite("new-doctor@example.test", User.Role.DOCTOR)
@@ -89,6 +91,34 @@ class OrganizationOperationsTests(TestCase):
         self.assertFalse(user.doctor_profile.is_verified)
         self.assertTrue(user.organization_memberships.filter(organization=self.facility, is_active=True).exists())
         self.assertEqual(self.accept(invite, identity=identity, **fields).status_code, 409)
+
+    def test_new_staff_invitees_keep_the_invited_role_and_organization(self):
+        cases = (
+            (
+                User.Role.DOCTOR,
+                {"qualification": "Clinical degree", "license_number": "doc-accept-1", "specialization": "General care"},
+            ),
+            (User.Role.NURSE, {"qualification": "Nursing degree", "license_number": "nurse-accept-1"}),
+            (User.Role.RECEPTIONIST, {}),
+        )
+        for index, (role, extra) in enumerate(cases):
+            with self.subTest(role=role):
+                email = f"new-{role.lower()}-{index}@example.test"
+                identity = self.identity(email)
+                invite = self.invite(email, role)
+                result = self.accept(invite, identity=identity, full_name="Synthetic Staff", **extra)
+                self.assertEqual(result.status_code, 200, result.data)
+                account = User.objects.get(email=email)
+                self.assertEqual(account.role, role)
+                self.assertEqual(str(account.supabase_uid), identity.id)
+                self.assertEqual(
+                    list(account.organization_memberships.filter(is_active=True).values_list("organization_id", "role")),
+                    [(self.facility.pk, role)],
+                )
+                profile = self.request("post", "/api/profile/sync/", identity=identity)
+                self.assertEqual(profile.status_code, 200, profile.data)
+                self.assertEqual(profile.data["role"], role)
+                self.assertEqual([item["id"] for item in profile.data["organizations"]], [self.facility.pk])
 
     def test_invitation_expiry_cancel_tenancy_and_role_escalation(self):
         actor = self.user("patient", User.Role.PATIENT)
