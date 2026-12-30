@@ -259,6 +259,10 @@ def book_for_patient(request, patient, data, *, receptionist=None):
                 existing_conditions=str(data.get("existing_conditions") or "").strip(),
                 reason_for_visit=str(data["reason_for_visit"]).strip(),
             )
+            notify(
+                doctor.user_id, InAppNotification.Kind.QUEUE_CHANGED, appointment.pk,
+                f"appointment-requested:{appointment.updated_at.isoformat()}",
+            )
             if receptionist:
                 log_audit_event(
                     action=AuditLog.Action.APPOINTMENT_BOOK, actor=receptionist, organization=organization,

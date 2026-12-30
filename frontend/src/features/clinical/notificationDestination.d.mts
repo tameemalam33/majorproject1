@@ -1,1 +1,1 @@
-export function notificationSection(kind: string, role: string): string | null;
+export function notificationSection(kind: string, role: string, eventKey?: string): string | null;

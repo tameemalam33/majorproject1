@@ -106,7 +106,10 @@ def complete_consultation(request, appointment_id):
     audit_encounter(
         request, context, AuditLog.Action.CONSULTATION_COMPLETE, "ConsultationNote", draft.final_note_id,
     )
-    notify(appointment.patient_id, "QUEUE_CHANGED", appointment_id, "consultation-complete")
+    notify(
+        appointment.patient_id, "QUEUE_CHANGED", appointment_id,
+        f"appointment-completed:{appointment.updated_at.isoformat()}",
+    )
     notify(appointment.patient_id, "MEDICAL_RECORD_UPDATED", appointment_id, f"note:{draft.final_note_id}")
     return completed_draft_response(draft)
 

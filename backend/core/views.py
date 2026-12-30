@@ -1498,6 +1498,12 @@ def doctor_appointment_decision(request, appointment_id):
                 appointment.save(update_fields=["status", "updated_at"])
                 if action == "ACCEPT":
                     notify(patient_id, kind.APPOINTMENT_CONFIRMED, appointment.pk, appointment.updated_at.isoformat())
+                elif action in ("REJECT", "COMPLETE"):
+                    event = "appointment-rejected" if action == "REJECT" else "appointment-completed"
+                    notify(
+                        patient_id, kind.QUEUE_CHANGED, appointment.pk,
+                        f"{event}:{appointment.updated_at.isoformat()}",
+                    )
 
     except SchedulingError as error:
         return Response({"error": str(error)}, status=error.status)

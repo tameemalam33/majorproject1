@@ -1,7 +1,7 @@
 const clinicalRoles = new Set(["DOCTOR", "NURSE"]);
 const workspaceRoles = new Set(["PATIENT", "ORGANIZATION_ADMIN", "RECEPTIONIST"]);
 
-export function notificationSection(kind, role) {
+export function notificationSection(kind, role, eventKey = "") {
   if (kind.startsWith("HOME_CARE_")) return workspaceRoles.has(role) || clinicalRoles.has(role) ? "home-care" : null;
   if (role === "PATIENT") {
     if (kind === "PRESCRIPTION_ISSUED") return "prescriptions";
@@ -13,7 +13,7 @@ export function notificationSection(kind, role) {
     return "appointments";
   }
   if (role === "DOCTOR") {
-    if (kind === "QUEUE_CHANGED") return "queue";
+    if (kind === "QUEUE_CHANGED") return eventKey.startsWith("appointment-") ? "appointments" : "queue";
     if (kind === "PRESCRIPTION_ISSUED" || kind === "CLINICAL_MESSAGE") return "records";
     if (kind === "TASK_ASSIGNED" || kind === "TASK_COMPLETED") return "patients";
     return "appointments";

@@ -166,7 +166,7 @@ def notifications(request):
         records = records.filter(read_at__isnull=True)
     if "before" in filters:
         records = records.filter(pk__lt=filters["before"])
-    rows = list(records.order_by("-pk").values("id", "kind", "subject_id", "created_at", "read_at")[:31])
+    rows = list(records.order_by("-pk").values("id", "kind", "subject_id", "event_key", "created_at", "read_at")[:31])
     return Response({"notifications": rows[:30], "unread_count": unread, "has_more": len(rows) > 30})
 
 

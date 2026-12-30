@@ -97,6 +97,7 @@ test("notification quick actions open authorized resource lists without stale su
   equal(notificationSection("APPOINTMENT_CONFIRMED", "PATIENT"), "appointments");
   equal(notificationSection("HOME_CARE_UPDATE", "PATIENT"), "home-care");
   equal(notificationSection("QUEUE_CHANGED", "DOCTOR"), "queue");
+  equal(notificationSection("QUEUE_CHANGED", "DOCTOR", "appointment-requested:2026-01-01T00:00:00+00:00"), "appointments");
   equal(notificationSection("TASK_ASSIGNED", "ORGANIZATION_ADMIN"), "staff");
   equal(notificationSection("HOME_CARE_PLAN", "RECEPTIONIST"), "home-care");
   equal(notificationSection("COMPLAINT_UPDATED", "SUPER_ADMIN"), null);
