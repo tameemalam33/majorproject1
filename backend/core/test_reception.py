@@ -59,6 +59,10 @@ class ReceptionPermissionsTests(TestCase):
         row = payload["appointments"][0]
         self.assertEqual(row["patient_name"], "Synthetic patient")
         self.assertFalse({"reason_for_visit", "existing_conditions", "patient_phone", "patient_age", "patient_id"} & row.keys())
+        direct = self.api.get(f"/api/reception/{own.pk}/appointments/?appointment={self.appointments[0].pk}")
+        self.assertEqual([record["id"] for record in direct.data["appointments"]], [self.appointments[0].pk])
+        foreign_direct = self.api.get(f"/api/reception/{own.pk}/appointments/?appointment={self.appointments[1].pk}")
+        self.assertEqual(foreign_direct.data["appointments"], [])
         self.assertEqual(self.api.get(f"/api/reception/{outside.pk}/appointments/").status_code, 403)
         self.membership.is_active = False
         self.membership.save(update_fields=["is_active"])

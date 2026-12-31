@@ -50,6 +50,7 @@ from .models import (
     VaultStorageOperation,
 )
 from .patient_hub_models import AppointmentFeedback
+from .community_models import PublicHealthcareReview
 from .serializers import (
     PatientVitalsSerializer,
     ConsultationNoteSerializer,
@@ -84,7 +85,7 @@ from .vault_services import (
 )
 from .publishing_services import publication_error, visible_healthcare_stories
 from .doctor_photo_storage import DoctorPhotoError, delete_photo, owned_photo_path, upload_photo
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .supabase_client import create_supabase_client
 from .vault_storage import (
     RETRY_DELAY, VaultStorageError, mark_storage_failure, open_vault_object,
@@ -101,7 +102,6 @@ from .clinical_services import (
     records_in_care_encounters,
 )
 from .platform_access import PlatformPermission, require_platform
-from .notifications import notify
 from .queue_models import InAppNotification
 from .scheduling import (
     ACTIVE_APPOINTMENTS, SchedulingError, appointment_interval, appointment_time_data, build_public_availability_context, doctor_appointment_data, next_public_slot,
@@ -624,9 +624,25 @@ def public_doctors(request):
         (F("service_rating") + F("waiting_rating") + F("professionalism_rating")) / Value(3.0),
         output_field=FloatField(),
     )))['prior'] or 0
+    public_rating_rows = PublicHealthcareReview.objects.filter(
+        doctor_id=OuterRef("pk"), status=PublicHealthcareReview.Status.PUBLISHED,
+    ).order_by().values("doctor_id").annotate(
+        review_count=Count("pk"), rating_average=Avg("rating"),
+    )
     doctors = doctors.annotate(
-        rating_count=Coalesce(Subquery(rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
-        rating_average=Subquery(rating_rows.values("rating_average")[:1], output_field=FloatField()),
+        legacy_rating_count=Coalesce(Subquery(rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
+        legacy_rating_average=Subquery(rating_rows.values("rating_average")[:1], output_field=FloatField()),
+        public_rating_count=Coalesce(Subquery(public_rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
+        public_rating_average=Subquery(public_rating_rows.values("rating_average")[:1], output_field=FloatField()),
+    ).annotate(
+        rating_count=F("legacy_rating_count") + F("public_rating_count"),
+        rating_average=Case(
+            When(rating_count__gt=0, then=ExpressionWrapper(
+                (Coalesce(F("legacy_rating_average"), Value(0.0)) * F("legacy_rating_count") +
+                 Coalesce(F("public_rating_average"), Value(0.0)) * F("public_rating_count")) /
+                (F("legacy_rating_count") + F("public_rating_count")), output_field=FloatField(),
+            )), default=Value(None), output_field=FloatField(),
+        ),
     ).annotate(
         rating_score=ExpressionWrapper(
             (F("rating_count") * F("rating_average") + Value(5.0 * float(overall_prior)))
@@ -1498,6 +1514,18 @@ def doctor_appointment_decision(request, appointment_id):
                 appointment.save(update_fields=["status", "updated_at"])
                 if action == "ACCEPT":
                     notify(patient_id, kind.APPOINTMENT_CONFIRMED, appointment.pk, appointment.updated_at.isoformat())
+                elif action in ("REJECT", "COMPLETE"):
+                    event = "appointment-rejected" if action == "REJECT" else "appointment-completed"
+                    notify(
+                        patient_id, kind.QUEUE_CHANGED, appointment.pk,
+                        f"{event}:{appointment.updated_at.isoformat()}",
+                    )
+                operation = {
+                    "ACCEPT": "appointment-confirmed", "REJECT": "appointment-rejected",
+                    "COMPLETE": "appointment-completed",
+                }.get(action)
+                if operation:
+                    notify_organization_operations(appointment, f"{operation}:{appointment.updated_at.isoformat()}")
 
     except SchedulingError as error:
         return Response({"error": str(error)}, status=error.status)
@@ -3206,6 +3234,12 @@ def organization_appointments(request, organization_id):
         "doctor__user__username", "appointment_date", "start_time", "end_time", "visit_type", "status", "created_at",
         "schedule_timezone", "scheduled_start", "scheduled_end",
     ).order_by("-appointment_date", "-start_time", "-id")
+
+    requested_appointment = request.query_params.get("appointment")
+    if requested_appointment:
+        if not requested_appointment.isascii() or not requested_appointment.isdecimal() or int(requested_appointment) < 1:
+            return Response({"error": "Appointment ID must be a valid number."}, status=400)
+        appointments = appointments.filter(pk=int(requested_appointment))
 
     operations_view = request.query_params.get("view") == "operations"
 

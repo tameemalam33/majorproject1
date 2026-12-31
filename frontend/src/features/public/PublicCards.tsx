@@ -1,8 +1,10 @@
-import { useState, type ReactNode } from "react";
-import { ArrowRight, BadgeCheck, Building2, CalendarDays, FileText, Heart, MapPin, Star, Stethoscope, UserRound } from "lucide-react";
+import { useState, type FormEvent, type ReactNode } from "react";
+import { ArrowRight, BadgeCheck, Bookmark, Building2, CalendarDays, FileText, Heart, MapPin, MessageCircle, Star, Stethoscope, UserRound } from "lucide-react";
 import { Button } from "../../components/ui";
 import { locationLabel, safeImageUrl, type Doctor, type Hospital, type Story } from "./data";
 import { PublicLink } from "./PublicLayout";
+import { patientRequest } from "../patient/patientRequest";
+import { API_URL } from "../../lib/api";
 
 export function PublicImage({ url, fallback, className }: { url?: string; fallback: ReactNode; className: string }) {
   const source = safeImageUrl(url);
@@ -83,16 +85,89 @@ export function PublicationDate({ value }: { value: string | null }) {
 }
 
 export function StoryCard({ story }: { story: Story }) {
+  const [liked, setLiked] = useState(Boolean(story.liked));
+  const [bookmarked, setBookmarked] = useState(Boolean(story.bookmarked));
+  const [likes, setLikes] = useState(story.likes ?? 0);
+  const [comments, setComments] = useState<{ id: number; author: string; body: string; replies: { id: number; author: string; body: string }[] }[]>([]);
+  const [commentBody, setCommentBody] = useState("");
+  const [showComments, setShowComments] = useState(false);
+  const [replyTo, setReplyTo] = useState<number>();
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  async function react() {
+    if (busy) return;
+    setBusy(true); setNotice("");
+    try {
+      const response = await patientRequest<{ liked: boolean; count: number }>(`/community/stories/${story.id}/reaction/`, { method: liked ? "DELETE" : "POST" });
+      setLiked(response.liked); setLikes(response.count);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Sign in to react to this story."); }
+    finally { setBusy(false); }
+  }
+  async function save() {
+    if (busy) return;
+    setBusy(true); setNotice("");
+    try {
+      const response = await patientRequest<{ bookmarked: boolean }>(`/community/stories/${story.id}/bookmark/`, { method: bookmarked ? "DELETE" : "POST" });
+      setBookmarked(response.bookmarked);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Sign in to save this story."); }
+    finally { setBusy(false); }
+  }
+  async function loadComments() {
+    const opening = !showComments;
+    setShowComments(opening);
+    if (!opening) return;
+    try {
+      const response = await fetch(`${API_URL}/community/stories/${story.id}/comments/`, { credentials: "omit", cache: "no-store" });
+      if (!response.ok) throw new Error("Comments could not be loaded.");
+      const data = await response.json() as { comments: typeof comments };
+      setComments(data.comments);
+    }
+    catch (error) { setNotice(error instanceof Error ? error.message : "Comments could not be loaded."); }
+  }
+  async function addComment(event: FormEvent) {
+    event.preventDefault();
+    try {
+      await patientRequest(`/community/stories/${story.id}/comments/`, { method: "POST", body: JSON.stringify({ body: commentBody, ...(replyTo ? { parent_id: replyTo } : {}) }) });
+      setCommentBody("");
+      setReplyTo(undefined);
+      const response = await fetch(`${API_URL}/community/stories/${story.id}/comments/`, { credentials: "omit", cache: "no-store" });
+      if (!response.ok) throw new Error("Comment was saved, but the refreshed comments could not be loaded.");
+      const data = await response.json() as { comments: typeof comments };
+      setComments(data.comments); setNotice("Comment added.");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Comment could not be added."); }
+  }
+  async function report() {
+    try {
+      await patientRequest("/community/reports/", { method: "POST", body: JSON.stringify({ story_id: story.id, reason: "OTHER", details: "Reported from the public community feed." }) });
+      setNotice("Thanks. The community team will review this report.");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Sign in to report this story."); }
+  }
   return <article className="public-card ds-card story-card">
     <PublicImage className="story-image" url={story.cover_image_url} fallback={<FileText size={35} />} />
     <div className="story-card-content">
-      <p className="public-card-category">{story.organization_name}</p>
+      <p className="public-card-category">{story.organization_name || (story.author ? <>{story.author.profile_id
+        ? <PublicLink href={`/${story.author.role === "NURSE" ? "nurses" : "doctors"}/${story.author.profile_id}`}>{story.author.name}</PublicLink>
+        : story.author.name} · {story.author.role.toLowerCase()}</> : "Mediqo community")}</p>
       <h3><PublicLink href={"/stories/" + story.id}>{story.title}</PublicLink></h3>
       <p className="story-preview">{story.description}</p>
       <PublicationDate value={story.published_at} />
       <PublicLink href={"/stories/" + story.id} className="public-text-link" aria-label={"Read " + story.title}>
         Read story <ArrowRight size={16} aria-hidden="true" />
       </PublicLink>
+      <div className="public-card-actions community-actions">
+        <Button variant={liked ? "secondary" : "outline"} aria-pressed={liked} disabled={busy} onClick={() => void react()}><Heart size={16} fill={liked ? "currentColor" : "none"} />{likes} {likes === 1 ? "like" : "likes"}</Button>
+        <Button variant="outline" onClick={() => void loadComments()}><MessageCircle size={16} />{comments.length || story.comments || 0} comments</Button>
+        <Button variant={bookmarked ? "secondary" : "outline"} aria-pressed={bookmarked} disabled={busy} onClick={() => void save()}><Bookmark size={16} fill={bookmarked ? "currentColor" : "none"} />{bookmarked ? "Saved" : "Save"}</Button>
+        <Button variant="ghost" onClick={() => void report()}>Report</Button>
+      </div>
+      {notice && <p className="public-location-status" role="status">{notice}</p>}
+      {showComments && <section className="community-comments" aria-label={`Comments on ${story.title}`}>
+        {comments.map(comment => <article key={comment.id}><strong>{comment.author}</strong><p>{comment.body}</p>
+          <Button variant="ghost" onClick={() => setReplyTo(comment.id)}>Reply</Button>
+          {comment.replies.map(reply => <p className="community-reply" key={reply.id}><strong>{reply.author}</strong> {reply.body}</p>)}</article>)}
+        {!comments.length && <p>No comments yet.</p>}
+        <form onSubmit={event => void addComment(event)}><label className="sr-only" htmlFor={`comment-${story.id}`}>{replyTo ? "Add a reply" : "Add a comment"}</label><input id={`comment-${story.id}`} className="ds-control" value={commentBody} maxLength={2000} onChange={event => setCommentBody(event.currentTarget.value)} placeholder={replyTo ? "Write a reply" : "Add a thoughtful comment"} required />{replyTo && <Button type="button" variant="ghost" onClick={() => setReplyTo(undefined)}>Cancel reply</Button>}<Button type="submit">{replyTo ? "Reply" : "Comment"}</Button></form>
+      </section>}
     </div>
   </article>;
 }

@@ -1,14 +1,7 @@
 :root {
-  font-family: "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --mediqo-deep-teal: #123B45;
-  --mediqo-aqua: #20A69A;
-  --mediqo-soft-mint: #D9F3EC;
-  --mediqo-off-white: #F4F7F6;
-  --mediqo-warm-coral: #FF9B71;
-  --mediqo-text: #123B45;
-  --mediqo-bg: #F4F7F6;
-  color: var(--mediqo-text);
-  background: var(--mediqo-bg);
+  font-family: var(--font-ui, "DM Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  color: var(--text, #0f172a);
+  background: var(--canvas, #f8fafc);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -39,6 +32,6 @@ img {
 }
 
 ::selection {
-  color: #123B45;
-  background: #D9F3EC;
+  color: #050923;
+  background: #a5f3fc;
 }

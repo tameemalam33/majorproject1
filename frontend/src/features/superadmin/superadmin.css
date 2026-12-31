@@ -15,14 +15,14 @@
 .sa-header p { max-width: 63ch; }
 .sa-hero {
   display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center;
-  gap: 1rem; min-width: 0; padding: clamp(1.15rem, 4vw, 2.6rem);
-  border: 1px solid var(--border); border-radius: 1.25rem;
-  background: linear-gradient(108deg,var(--surface),var(--accent-quiet) 72%,var(--accent-soft));
+  gap: 1rem; min-width: 0; padding: clamp(1.05rem, 3vw, 1.8rem);
+  border: 1px solid var(--border); border-inline-start: 4px solid var(--role-accent, var(--action)); border-radius: 1rem;
+  background: var(--surface);
 }
 .sa-hero-symbol {
   display: grid; place-items: center; width: clamp(4.5rem, 11vw, 8rem); aspect-ratio: 1;
-  margin-inline: clamp(.1rem, 3vw, 2.75rem); color: var(--action); border-radius: 1.6rem;
-  background: var(--surface); box-shadow: var(--shadow-overlay); transform: rotate(-8deg);
+  margin-inline: clamp(.1rem, 3vw, 2.75rem); color: var(--role-accent, var(--action)); border-radius: 1.2rem;
+  background: var(--accent-quiet); transform: rotate(-8deg);
 }
 .sa-hero-symbol svg { width: 52%; height: auto; transform: rotate(8deg); }
 .sa-metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: .65rem; }

@@ -32,6 +32,8 @@ export default function NurseManagement({ organizationId, colors }: Props) {
   const [nurses, setNurses] = useState<Nurse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [statusMessage, setStatusMessage] = useState("");
+  const [updatingNurseId, setUpdatingNurseId] = useState<number | null>(null);
   const [showAddModal, setShowAddModal] = useState(false);
 
   const [fullName, setFullName] = useState("");
@@ -113,23 +115,38 @@ export default function NurseManagement({ organizationId, colors }: Props) {
     }
   }
 
-  async function toggleStatus(nurseId: number) {
+  async function toggleStatus(nurse: Nurse) {
+    const nextActive = !nurse.is_active;
+    setError("");
+    setStatusMessage("");
+    setUpdatingNurseId(nurse.id);
     try {
       const token = await getSessionToken();
       const res = await fetch(
-        `${API_URL}/organization/${organizationId}/nurses/${nurseId}/status/`,
+        `${API_URL}/organization/${organizationId}/nurses/${nurse.id}/status/`,
         {
           method: "PATCH",
-          headers: { Authorization: `Bearer ${token}` },
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({ is_active: nextActive }),
         }
       );
+      const data = await res.json();
       if (!res.ok) {
-        const data = await res.json();
         throw new Error(data.error || "Status update failed.");
       }
+      if (data.is_active !== nextActive) {
+        throw new Error("The membership change could not be confirmed. Refresh and try again.");
+      }
+      setStatusMessage(`${nurse.name} was ${nextActive ? "activated" : "deactivated"}.`);
       await loadNurses();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Status update failed.");
+      setError(err instanceof Error ? err.message : "Status update failed. Please try again.");
+    } finally {
+      setUpdatingNurseId(null);
     }
   }
 
@@ -170,10 +187,11 @@ export default function NurseManagement({ organizationId, colors }: Props) {
       </div>
 
       {error && (
-        <div style={{ padding: 14, backgroundColor: "#fee2e2", color: "#991b1b", borderRadius: 8, marginBottom: 16 }}>
+        <div role="alert" style={{ padding: 14, backgroundColor: "#fee2e2", color: "#991b1b", borderRadius: 8, marginBottom: 16 }}>
           {error}
         </div>
       )}
+      {statusMessage && <div role="status" aria-live="polite" style={{ padding: 12, color: colors.primary, marginBottom: 12 }}>{statusMessage}</div>}
 
       {loading ? (
         <div style={{ padding: 30, textAlign: "center", color: colors.muted }}>
@@ -245,7 +263,9 @@ export default function NurseManagement({ organizationId, colors }: Props) {
               </div>
 
               <button
-                onClick={() => toggleStatus(nurse.id)}
+                onClick={() => void toggleStatus(nurse)}
+                disabled={updatingNurseId === nurse.id}
+                aria-busy={updatingNurseId === nurse.id}
                 style={{
                   padding: "8px 16px",
                   borderRadius: 8,
@@ -257,7 +277,7 @@ export default function NurseManagement({ organizationId, colors }: Props) {
                   cursor: "pointer",
                 }}
               >
-                {nurse.is_active ? "Deactivate" : "Activate"}
+                {updatingNurseId === nurse.id ? "Updating..." : nurse.is_active ? "Deactivate" : "Activate"}
               </button>
             </div>
           ))}

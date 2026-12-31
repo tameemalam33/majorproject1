@@ -15,5 +15,7 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}) {
   if (typeof options.body === "string" && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
-  return fetch(API_URL + endpoint, { ...options, headers, cache: "no-store" });
+  const timeout = AbortSignal.timeout(30_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  return fetch(API_URL + endpoint, { ...options, headers, signal, cache: "no-store" });
 }

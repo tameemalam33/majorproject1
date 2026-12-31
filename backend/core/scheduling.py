@@ -11,7 +11,7 @@ from django.utils import timezone
 from .connected_models import ConsultationDraft
 from .clinical_services import log_audit_event
 from .models import Appointment, AuditLog, DoctorAvailability, DoctorAvailabilityException, OrganizationMembership, User
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .queue_models import EncounterQueue
 from .queue_services import encounter_queue_state
 from .roster_models import StaffLeave, StaffShift
@@ -109,6 +109,9 @@ def cancel_locked_appointment(appointment, actor, recipients, *, request=None, f
     appointment.save(update_fields=["status", "updated_at"])
     for recipient_id in set(recipients):
         notify(recipient_id, "APPOINTMENT_CANCELLED", appointment.pk, appointment.updated_at.isoformat())
+    notify_organization_operations(
+        appointment, f"appointment-cancelled:{appointment.updated_at.isoformat()}", exclude_user_id=actor.pk,
+    )
     log_audit_event(
         AuditLog.Action.APPOINTMENT_CANCEL, actor=actor, organization=appointment.organization,
         target_model="Appointment", target_id=appointment.pk, request=request,

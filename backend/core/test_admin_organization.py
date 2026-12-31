@@ -127,6 +127,11 @@ class OrganizationOperationsTests(TestCase):
         self.assertEqual(len(response.data["appointments"]), 30)
         self.assertTrue(response.data["has_next"])
         self.assertEqual(len(queries), 4)
+        selected_id = response.data["appointments"][0]["id"]
+        selected = self.client.get(endpoint + f"&appointment={selected_id}")
+        self.assertEqual(selected.data["total"], 1)
+        self.assertEqual(selected.data["appointments"][0]["id"], selected_id)
+        self.assertEqual(self.client.get(endpoint + "&appointment=invalid").status_code, 400)
         for item in response.data["appointments"]:
             self.assertEqual(set(item["patient"]), {"name"})
             self.assertNotIn("reason_for_visit", item)

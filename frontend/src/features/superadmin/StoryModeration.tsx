@@ -69,12 +69,15 @@ export default function StoryModeration() {
   const [decision, setDecision] = useState<Decision>();
   const [message, setMessage] = useState("");
   const query = useProtectedResource<Page & { stories: StorySummary[] }>(adminPath("stories", { ...filters, limit: 25, summary: 1 }));
+  const community = useProtectedResource<{ reviews: { id: number; rating: number; body: string; patient: string; target: string; created_at: string }[];
+    reports: { id: number; reason: string; details: string; story_id: number | null; comment_id: number | null; created_at: string }[] }>("/superadmin/community/moderation/");
 
   function refresh(message = "") {
     setMessage(message);
     setSelected(undefined);
     setDecision(undefined);
     query.reload();
+    community.reload();
     focusHeading();
   }
 
@@ -109,6 +112,28 @@ export default function StoryModeration() {
         { id: "action", header: "Details", cell: story => <Button variant="outline" onClick={() => setSelected(story)}>Review story</Button> },
       ]} /> : <Empty title="No stories in this queue">Change the publication status or search for another story.</Empty>}
       <Pagination page={filters.page} hasNext={query.data.has_next} onPage={page => setFilters(current => ({ ...current, page }))} />
+    </>}</ResourceState>
+    <ResourceState {...community} label="Loading community reports and reviews…">{community.data && <>
+      <Header title="Community reports">Review privacy, safety and conduct reports. Decisions require a recorded reason.</Header>
+      {community.data.reports.length ? <Table label="Open community reports" items={community.data.reports} columns={[
+        { id: "concern", header: "Concern", primary: true, cell: row => <>{enumLabel(row.reason)}<small>{row.details || "No additional details"}</small></> },
+        { id: "target", header: "Reported item", cell: row => row.story_id ? `Story #${row.story_id}` : `Comment #${row.comment_id}` },
+        { id: "date", header: "Reported", cell: row => adminDate(row.created_at) },
+        { id: "action", header: "Decision", cell: row => <div className="sa-actions">
+          <Button variant="outline" onClick={() => setDecision({ label: "Dismiss report", warning: "Close this report without changing the reported content.", endpoint: "/superadmin/community/moderation/", payload: { kind: "report", id: row.id, action: "DISMISS" }, destructive: false, reason: { field: "reason", required: true } })}>Dismiss</Button>
+          <Button variant="destructive" onClick={() => setDecision({ label: "Action report", warning: "Archive the reported story or hide the reported comment.", endpoint: "/superadmin/community/moderation/", payload: { kind: "report", id: row.id, action: "ACTION" }, destructive: true, reason: { field: "reason", required: true } })}>Take action</Button>
+        </div> },
+      ]} /> : <Empty title="No open community reports">New reports will appear here for review.</Empty>}
+      <Header title="Verified healthcare reviews">Patient reviews remain pending until a platform moderator reviews them.</Header>
+      {community.data.reviews.length ? <Table label="Pending patient reviews" items={community.data.reviews} columns={[
+        { id: "target", header: "Provider", primary: true, cell: row => <>{row.target}<small>Patient: {row.patient}</small></> },
+        { id: "rating", header: "Rating", cell: row => `${row.rating} / 5` },
+        { id: "review", header: "Review", cell: row => row.body || "No written review" },
+        { id: "decision", header: "Decision", cell: row => <div className="sa-actions">
+          <Button variant="outline" onClick={() => setDecision({ label: "Reject review", warning: "Keep this review out of public ratings.", endpoint: "/superadmin/community/moderation/", payload: { kind: "review", id: row.id, action: "REJECT" }, destructive: true, reason: { field: "reason", required: true } })}>Reject</Button>
+          <Button onClick={() => setDecision({ label: "Approve review", warning: "Publish this eligible patient review on the provider profile.", endpoint: "/superadmin/community/moderation/", payload: { kind: "review", id: row.id, action: "APPROVE" }, destructive: false, reason: { field: "reason", required: true } })}>Approve</Button>
+        </div> },
+      ]} /> : <Empty title="No pending patient reviews">Eligible reviews appear after patient submission.</Empty>}
     </>}</ResourceState>
     {decision ? <DecisionForm decision={decision} onBack={() => setDecision(undefined)} onSuccess={refresh} onConflict={() => refresh()} /> : selected &&
       <StoryDetail id={selected.id} title={selected.title} onDismiss={() => setSelected(undefined)} onReview={review} />}

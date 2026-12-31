@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import LandingPage, { type Doctor } from "../LandingPage";
+import type { Doctor } from "../LandingPage";
 import { Button, LoadingState, StatusPanel } from "../components/ui";
 import { API_URL } from "../lib/api";
 import { navigate, useRoute } from "./navigation";
@@ -9,6 +9,7 @@ import { PublicLayout, PublicLoading } from "../features/public/PublicLayout";
 import "../App.css";
 
 const AuthPage = lazy(() => import("../features/auth/AuthPage"));
+const LandingPage = lazy(() => import("../LandingPage"));
 const StaffInvitation = lazy(() => import("../features/auth/StaffInvitation"));
 const Directory = lazy(() => import("../features/public/Directory"));
 const PublicProfile = lazy(() => import("../features/public/PublicProfile"));

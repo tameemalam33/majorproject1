@@ -1,12 +1,12 @@
 import { useEffect } from "react";
 import { ArrowRight, Building2, Camera, FileText, MapPin, UserRound } from "lucide-react";
 import { Button } from "../../components/ui";
-import { directoryHref, locationLabel, safeImageUrl, type DirectoryKind, type Doctor, type HospitalProfile, type Story } from "./data";
+import { directoryHref, locationLabel, safeImageUrl, type DirectoryKind, type Doctor, type HospitalProfile, type NursePublicProfile, type Story } from "./data";
 import { DoctorCard, PublicationDate, PublicImage, StoryCard } from "./PublicCards";
 import { PublicLink, PublicLoading, PublicStatus } from "./PublicLayout";
 import { usePublicResource } from "./usePublicResource";
 
-const directoryTitles = { doctors: "Doctors", hospitals: "Hospitals", stories: "Healthcare stories" };
+const directoryTitles = { doctors: "Doctors", hospitals: "Hospitals", stories: "Healthcare stories", nurses: "Nurse profiles" };
 const currency = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" });
 
 function DoctorProfile({ doctor, book, base }: { doctor: Doctor; book: (doctor: Doctor) => void; base: string }) {
@@ -95,14 +95,48 @@ function StoryDetails({ story }: { story: Story }) {
   </article>;
 }
 
+function NurseDetails({ nurse, base }: { nurse: NursePublicProfile; base: string }) {
+  return <>
+    <div className="profile-heading"><span className="profile-logo"><UserRound size={38} aria-hidden="true" /></span>
+      <div><p className="public-card-category">Verified nurse</p><h1>{nurse.name}</h1><p>{nurse.qualification}</p>
+        <p className="public-card-facts">{nurse.experience_years} years of experience · {nurse.rating_count ? `${nurse.rating_average} / 5 from ${nurse.rating_count} eligible reviews` : "No eligible patient reviews yet"}</p></div>
+    </div>
+    <div className="profile-sections">
+      <section className="ds-card profile-panel"><h2>Approved organization affiliations</h2>
+        {nurse.organizations.length ? nurse.organizations.map(org => <p key={org.id}><PublicLink href={base + "/hospitals/" + org.id}>{org.name}</PublicLink>{org.city ? ` · ${org.city}` : ""}</p>) : <p>No public affiliation is available.</p>}
+      </section>
+      <section className="profile-panel"><h2>Published educational articles</h2>
+        {nurse.articles.length ? <ul>{nurse.articles.map(article => <li key={article.id}><PublicLink href={base + "/stories/" + article.id}>{article.title}</PublicLink><PublicationDate value={article.published_at} /></li>)}</ul> : <p>No published articles yet.</p>}
+      </section>
+    </div>
+  </>;
+}
+
+function PublicReviews({ target, id }: { target: "doctor" | "nurse" | "organization"; id: number }) {
+  const query = usePublicResource<{ rating_average: number | null; rating_count: number; reviews: { id: number; rating: number; body: string; author: string; created_at: string }[] }>(
+    `reviews/?target=${target}&target_id=${id}`,
+  );
+  return <section className="ds-card profile-panel public-reviews" aria-label="Eligible patient reviews">
+    <h2>Patient ratings and reviews</h2>
+    {query.loading ? <p role="status">Loading verified ratings…</p>
+      : query.error ? <PublicStatus title="Ratings are temporarily unavailable" message={query.error} retry={query.retry} />
+        : <><p>{query.data?.rating_count ? `${query.data.rating_average} / 5 from ${query.data.rating_count} eligible completed-care ratings` : "No eligible completed-care ratings yet."}</p>
+          {query.data?.reviews.map(review => <article className="public-review" key={review.id}>
+            <strong>{review.rating} / 5 · {review.author}</strong>
+            <time dateTime={review.created_at}>{new Intl.DateTimeFormat("en-IN", { dateStyle: "medium" }).format(new Date(review.created_at))}</time>
+            {review.body && <p>{review.body}</p>}
+          </article>)}</>}
+  </section>;
+}
+
 export default function PublicProfile({ kind, id, onBookDoctor, workspace = false }: {
-  kind: DirectoryKind;
+  kind: DirectoryKind | "nurses";
   id: number;
   onBookDoctor: (doctor: Doctor | number) => void;
   workspace?: boolean;
 }) {
   const base = workspace ? "/workspace/patient" : "";
-  const query = usePublicResource<Doctor | HospitalProfile | Story>(kind + "/" + id + "/");
+  const query = usePublicResource<Doctor | HospitalProfile | Story | NursePublicProfile>(kind + "/" + id + "/");
   const data = query.data;
   const title = data && ("title" in data ? data.title : data.name);
   useEffect(() => {
@@ -117,8 +151,9 @@ export default function PublicProfile({ kind, id, onBookDoctor, workspace = fals
     {query.loading ? <PublicLoading label="Loading profile…" />
       : query.error ? <PublicStatus title={query.missing ? "Page unavailable" : "Could not load this page"}
         message={query.error} retry={query.missing ? undefined : query.retry} />
-      : kind === "doctors" ? <DoctorProfile doctor={data as Doctor} book={onBookDoctor} base={base} />
-      : kind === "hospitals" ? <HospitalDetails hospital={data as HospitalProfile} book={onBookDoctor} base={base} />
+      : kind === "doctors" ? <><DoctorProfile doctor={data as Doctor} book={onBookDoctor} base={base} /><PublicReviews target="doctor" id={id} /></>
+      : kind === "hospitals" ? <><HospitalDetails hospital={data as HospitalProfile} book={onBookDoctor} base={base} /><PublicReviews target="organization" id={id} /></>
+      : kind === "nurses" ? <><NurseDetails nurse={data as NursePublicProfile} base={base} /><PublicReviews target="nurse" id={id} /></>
       : <StoryDetails story={data as Story} />}
   </div>;
 }

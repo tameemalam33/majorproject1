@@ -50,6 +50,7 @@ AUDIT_TARGETS = {
     "PatientComplaint", "Prescription", "VaultStorageOperation",
     "StaffShift", "StaffLeave",
     "StaffInvitation", "OrganizationMembership", "OrganizationAnnouncement",
+    "CommunityComment", "CommunityReport", "PublicHealthcareReview",
     "HomeCareService", "HomeCareCoverage", "HomeCareEligibility", "HomeCareVisit", "HomeCareEscalation", "HomeCarePlan",
 }
 

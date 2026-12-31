@@ -12,6 +12,7 @@ export const workspaces = {
     segment: "doctor", label: "Doctor workspace", sections: {
       overview: "Overview", appointments: "Appointments", patients: "Patients", records: "Consultations",
       queue: "Clinical queue", availability: "Schedule", templates: "Prescription templates", "home-care": "Home Care",
+      articles: "Community articles",
       "staff-roster": "Staff roster", announcements: "Announcements", notifications: "Notifications", profile: "Professional Profile", settings: "Settings",
       verification: "Professional verification",
     },
@@ -19,6 +20,7 @@ export const workspaces = {
   NURSE: {
     segment: "nurse", label: "Nurse workspace", sections: {
       overview: "Overview", assignments: "My Tasks", "patient-care": "Assigned Patients", "home-care": "Home Care",
+      articles: "Community articles",
       "staff-roster": "Staff roster", announcements: "Announcements", notifications: "Notifications", profile: "Profile", settings: "Settings",
       verification: "Professional verification",
     },
@@ -41,7 +43,7 @@ export const workspaces = {
   },
   SUPER_ADMIN: {
     segment: "admin", label: "Platform administration", sections: {
-      overview: "Overview", organizations: "Organizations", users: "Users",
+      overview: "Overview", notifications: "Notifications", organizations: "Organizations", users: "Users",
       verification: "Professional verification", stories: "Story moderation", audit: "Security and audit",
       settings: "Platform controls", "home-care": "Home Care oversight", cases: "Complaints and incidents",
       analytics: "Platform analytics", health: "System health", announcements: "Announcements", "platform-access": "Platform access",
@@ -59,7 +61,7 @@ const superAdminSectionPermissions: Record<string, string> = {
 export function accessibleWorkspaceSections(role: Role, platformPermissions: readonly string[] = []) {
   const sections = Object.keys(workspaces[role].sections);
   if (role !== "SUPER_ADMIN") return sections;
-  return sections.filter(section => section === "overview" || platformPermissions.includes("OWNER")
+  return sections.filter(section => section === "overview" || section === "notifications" || platformPermissions.includes("OWNER")
     || platformPermissions.includes(superAdminSectionPermissions[section] ?? ""));
 }
 
@@ -84,7 +86,7 @@ export type Route =
   | { page: "home" | "home-care" | "sign-in" | "missing" | "organization-apply" | "staff-invitation" }
   | { page: "organization-clarification"; applicationId: number }
   | { page: "directory"; kind: "doctors" | "hospitals" | "stories" }
-  | { page: "public-profile"; kind: "doctors" | "hospitals" | "stories"; id: number }
+  | { page: "public-profile"; kind: "doctors" | "hospitals" | "stories" | "nurses"; id: number }
   | { page: "book"; doctorId: number }
   | { page: "workspace"; role: Role; section: string; organizationId: number | null; profileId?: number };
 
@@ -110,10 +112,10 @@ export function readRoute(path: string): Route {
   if (applicationId) return { page: "organization-clarification", applicationId };
   if (pathname === "/staff-invitation") return { page: "staff-invitation" };
 
-  const publicPath = /^\/(doctors|hospitals|stories)(?:\/([^/]+))?$/.exec(pathname);
+  const publicPath = /^\/(doctors|hospitals|stories|nurses)(?:\/([^/]+))?$/.exec(pathname);
   if (publicPath) {
-    const kind = publicPath[1] as "doctors" | "hospitals" | "stories";
-    if (!publicPath[2]) return { page: "directory", kind };
+    const kind = publicPath[1] as "doctors" | "hospitals" | "stories" | "nurses";
+    if (!publicPath[2]) return kind === "nurses" ? { page: "missing" } : { page: "directory", kind };
     const id = validId(publicPath[2]);
     return id ? { page: "public-profile", kind, id } : { page: "missing" };
   }

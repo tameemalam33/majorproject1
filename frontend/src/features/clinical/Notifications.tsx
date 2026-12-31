@@ -6,7 +6,7 @@ import { protectedRequest, useProtectedResource } from "../../lib/protectedResou
 import { displayDate } from "../patient/patientData";
 import { ClinicalEmpty, ClinicalHeader, ClinicalLink, ClinicalResult, Feedback, Panel, useClinicalAction } from "./ClinicalUI";
 import { clinicalHref } from "./clinicalData";
-import { notificationSection } from "./notificationDestination.mjs";
+import { notificationDetailQuery, notificationSection } from "./notificationDestination.mjs";
 
 const labels: Record<string, string> = {
   APPOINTMENT_CONFIRMED: "Appointment confirmed", APPOINTMENT_CANCELLED: "Appointment cancelled",
@@ -18,6 +18,7 @@ const labels: Record<string, string> = {
   COMPLAINT_UPDATED: "Complaint updated",
   HOME_CARE_UPDATE: "Home Care visit updated", HOME_CARE_ESCALATION: "Home Care clinical escalation",
   HOME_CARE_PLAN: "Recurring Home Care plan updated", HOME_CARE_REMINDER: "Upcoming Home Care visit",
+  PLATFORM_CASE_UPDATE: "Platform case updated",
 };
 const preferenceFields = [
   ["medication_reminders", "Medication reminders"], ["follow_up_reminders", "Follow-up reminders"],
@@ -25,7 +26,7 @@ const preferenceFields = [
 ] as const;
 const preferencesPath = "/notifications/preferences/";
 type Preferences = Record<(typeof preferenceFields)[number][0], boolean>;
-type Notice = { id: number; kind: string; subject_id: number; created_at: string; read_at: string | null };
+type Notice = { id: number; kind: string; subject_id: number; organization_id?: number; event_key: string; created_at: string; read_at: string | null };
 type Inbox = { notifications: Notice[]; unread_count: number; has_more: boolean };
 
 export default function Notifications({ role, organizationId }: { role: Role; organizationId?: number }) {
@@ -50,11 +51,14 @@ export default function Notifications({ role, organizationId }: { role: Role; or
   }
 
   function destination(item: Notice) {
-    const section = notificationSection(item.kind, role);
+    const section = notificationSection(item.kind, role, item.event_key);
     if (!section) return;
-    return role === "DOCTOR" || role === "NURSE"
-      ? clinicalHref(role, section, organizationId)
-      : workspacePath(role, section, organizationId);
+    const activeOrganizationId = item.organization_id ?? organizationId;
+    const base = role === "DOCTOR" || role === "NURSE"
+      ? clinicalHref(role, section, activeOrganizationId)
+      : workspacePath(role, section, activeOrganizationId);
+    const query = notificationDetailQuery(item.kind, role, item.subject_id, item.event_key);
+    return query ? `${base}${base.includes("?") ? "&" : "?"}${query}` : base;
   }
 
   return <div className="clinical clinical-stack">
@@ -76,10 +80,10 @@ export default function Notifications({ role, organizationId }: { role: Role; or
           {notices.length ? <ul className="clinical-list clinical-history">{notices.map(item => {
             const href = destination(item);
             return <li className="clinical-titlebar" key={item.id}>
-              <div><strong>{labels[item.kind] ?? "Care update"}</strong>
+              <div><strong>{noticeLabel(item) ?? "Care update"}</strong>
                 <p>{displayDate(item.created_at, true)} · {item.read_at ? "Read" : "Unread"}</p></div>
               <div className="clinical-actions">
-                {href && <ClinicalLink href={href} secondary>Open workspace section</ClinicalLink>}
+                {href && <ClinicalLink href={href} secondary>Open related care</ClinicalLink>}
                 {!item.read_at && <Button variant="ghost" disabled={action.busy} onClick={() => markRead(item.id)}>Mark read</Button>}
               </div>
             </li>;
@@ -93,6 +97,16 @@ export default function Notifications({ role, organizationId }: { role: Role; or
       </ClinicalResult>
     </Panel>
   </div>;
+}
+
+function noticeLabel(item: Notice) {
+  if (item.event_key.startsWith("appointment-requested:")) return "New appointment request";
+  if (item.event_key.startsWith("appointment-confirmed:")) return "Appointment confirmed";
+  if (item.event_key.startsWith("appointment-rejected:")) return "Appointment declined";
+  if (item.event_key.startsWith("appointment-completed:")) return "Appointment completed";
+  if (item.event_key.startsWith("appointment-rescheduled:")) return "Appointment rescheduled";
+  if (item.event_key.startsWith("appointment-cancelled:")) return "Appointment cancelled";
+  return labels[item.kind];
 }
 
 function NotificationPreferences() {

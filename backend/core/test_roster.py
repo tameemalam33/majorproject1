@@ -20,9 +20,9 @@ class RosterFixtures(SchedulingFixtures):
     def setUp(self):
         super().setUp()
         self.second_admin = self.account("west-admin", User.Role.ORGANIZATION_ADMIN)
-        self.receptionist = self.account("receptionist", User.Role.RECEPTIONIST)
-        for user, organization in [(self.second_admin, self.west), (self.receptionist, self.east)]:
-            OrganizationMembership.objects.create(user=user, organization=organization, role=user.role)
+        # SchedulingFixtures already creates and attaches the receptionist to
+        # the east organization. Reuse that account to keep this fixture valid.
+        OrganizationMembership.objects.create(user=self.second_admin, organization=self.west, role=self.second_admin.role)
 
     def roster(self, organization, shift_id=None):
         path = f"/api/organizations/{organization.pk}/staff-roster/"

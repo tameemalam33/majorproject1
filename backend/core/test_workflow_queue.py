@@ -13,7 +13,7 @@ from .models import (
     Appointment, AuditLog, CareTask, ConsultationDraft, DoctorProfile, NurseProfile, Organization,
     OrganizationMembership, PatientVitals, User,
 )
-from .notifications import notify
+from .notifications import notify, notify_organization_operations
 from .queue_models import EncounterQueue, InAppNotification
 
 
@@ -51,10 +51,10 @@ class QueueWorkflowTests(TransactionTestCase):
             schedule_timezone=self.organization.scheduling_timezone,
         )
         self.queue_path = f"/api/appointments/{self.appointment.pk}/queue/"
-        identities = {str(item.supabase_uid): item for item in (self.patient, self.other, self.doctor_user, self.nurse_user)}
+        self.identities = {str(item.supabase_uid): item for item in (self.patient, self.other, self.doctor_user, self.nurse_user)}
 
         def authenticate(token):
-            owner = identities.get(token)
+            owner = self.identities.get(token)
             return SimpleNamespace(id=str(owner.supabase_uid), email=owner.email, user_metadata={}) if owner else None
 
         auth_patch = patch("core.views.get_supabase_user", side_effect=authenticate)
@@ -182,3 +182,44 @@ class QueueWorkflowTests(TransactionTestCase):
         alien.refresh_from_db()
         self.assertIsNotNone(first.read_at)
         self.assertIsNone(alien.read_at)
+
+    def test_notification_summary_is_lightweight_and_organization_events_are_scoped(self):
+        admin = User.objects.create_user(
+            username="queue-admin", email="queue-admin@example.test", role=User.Role.ORGANIZATION_ADMIN,
+            supabase_uid=uuid4(),
+        )
+        receptionist = User.objects.create_user(
+            username="queue-reception", email="queue-reception@example.test", role=User.Role.RECEPTIONIST,
+            supabase_uid=uuid4(),
+        )
+        inactive = User.objects.create_user(
+            username="queue-inactive-admin", email="queue-inactive-admin@example.test",
+            role=User.Role.ORGANIZATION_ADMIN, supabase_uid=uuid4(),
+        )
+        foreign = User.objects.create_user(
+            username="queue-foreign-reception", email="queue-foreign-reception@example.test",
+            role=User.Role.RECEPTIONIST, supabase_uid=uuid4(),
+        )
+        self.identities[str(admin.supabase_uid)] = admin
+        self.identities[str(receptionist.supabase_uid)] = receptionist
+        self.identities[str(inactive.supabase_uid)] = inactive
+        self.identities[str(foreign.supabase_uid)] = foreign
+        for user in (admin, receptionist):
+            OrganizationMembership.objects.create(user=user, role=user.role, organization=self.organization)
+        OrganizationMembership.objects.create(user=inactive, role=inactive.role, organization=self.organization, is_active=False)
+        other_org = Organization.objects.create(
+            name="Synthetic foreign clinic", organization_type="CLINIC", registration_number="foreign-clinic",
+            email="foreign-clinic@example.test", verification_status="APPROVED", created_by=self.other,
+        )
+        OrganizationMembership.objects.create(user=foreign, role=foreign.role, organization=other_org)
+        with transaction.atomic():
+            notify_organization_operations(self.appointment, "appointment-requested:synthetic")
+
+        for user in (admin, receptionist):
+            summary = self.actor_client(user).get("/api/notifications/?summary=true")
+            self.assertEqual(summary.status_code, 200)
+            self.assertEqual(summary.data, {"notifications": [], "unread_count": 1, "has_more": False})
+            inbox = self.actor_client(user).get("/api/notifications/?filter=unread")
+            self.assertEqual(inbox.data["notifications"][0]["organization_id"], self.organization.pk)
+        self.assertFalse(InAppNotification.objects.filter(recipient__in=(inactive, foreign)).exists())
+        self.assertFalse(InAppNotification.objects.filter(recipient=self.nurse_user).exists())

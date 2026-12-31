@@ -8,6 +8,22 @@
   grid-template-columns: 15rem minmax(0, 1fr);
   min-height: 100dvh;
 }
+.workspace[data-role="PATIENT"] { --role-accent: #2563eb; --role-action: #2563eb; }
+.workspace[data-role="DOCTOR"] { --role-accent: #0891b2; --role-action: #0e7490; }
+.workspace[data-role="NURSE"] { --role-accent: #059669; --role-action: #047857; }
+.workspace[data-role="ORGANIZATION_ADMIN"] { --role-accent: #9333ea; --role-action: #7e22ce; }
+.workspace[data-role="RECEPTIONIST"] { --role-accent: #d97706; --role-action: #b45309; }
+.workspace[data-role="SUPER_ADMIN"] { --role-accent: #050923; --role-action: #050923; }
+.workspace[data-theme="dark"][data-role="PATIENT"] { --role-action: #60a5fa; }
+.workspace[data-theme="dark"][data-role="DOCTOR"] { --role-action: #22d3ee; }
+.workspace[data-theme="dark"][data-role="NURSE"] { --role-action: #34d399; }
+.workspace[data-theme="dark"][data-role="ORGANIZATION_ADMIN"] { --role-action: #c084fc; }
+.workspace[data-theme="dark"][data-role="RECEPTIONIST"] { --role-action: #fbbf24; }
+.workspace[data-theme="dark"][data-role="SUPER_ADMIN"] { --role-action: #93c5fd; }
+.workspace { --role-on-action: #fff; }
+.workspace[data-theme="dark"] { --role-on-action: #050923; }
+.workspace .ds-button.primary { background: var(--role-action, var(--action)); color: var(--role-on-action); }
+.workspace .ds-button.primary:hover:enabled { filter: brightness(.94); }
 .workspace.workspace-collapsed { grid-template-columns: 4.25rem minmax(0, 1fr); }
 .workspace-skip {
   position: fixed;
@@ -58,7 +74,7 @@
   place-items: center;
   border-radius: var(--radius-md);
   background: var(--accent-soft);
-  color: var(--action);
+  color: var(--role-action, var(--action));
 }
 .workspace-links { display: grid; gap: var(--space-1); }
 .workspace-links a, .workspace-account-panel a {
@@ -75,8 +91,34 @@
   transition: background-color var(--time-fast), color var(--time-fast);
 }
 .workspace-links svg { flex-shrink: 0; }
+.workspace-notification-count {
+  display: inline-grid;
+  min-width: 1.35rem;
+  height: 1.35rem;
+  margin-inline-start: auto;
+  padding-inline: .25rem;
+  place-items: center;
+  border-radius: var(--radius-pill);
+  color: var(--surface);
+  background: var(--role-accent, var(--action));
+  font-size: .7rem;
+  font-weight: 800;
+  line-height: 1;
+}
 .workspace-links a:hover, .workspace-account-panel a:hover { background: var(--surface-hover); color: var(--text); }
 .workspace-links a[aria-current="page"] { color: var(--action); background: var(--accent-soft); }
+.workspace-links a[aria-current="page"] { color: var(--role-action, var(--action)); box-shadow: inset 3px 0 var(--role-accent, var(--action)); }
+.workspace-more-nav { display: grid; gap: var(--space-1); }
+.workspace-more-nav > summary {
+  display: flex; align-items: center; gap: var(--space-3); min-height: 44px; padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm); color: var(--text-secondary); cursor: pointer; list-style: none; font-size: var(--text-sm); font-weight: 650;
+}
+.workspace-more-nav > summary::-webkit-details-marker { display: none; }
+.workspace-more-nav > summary svg:last-child { margin-inline-start: auto; transition: transform var(--time-fast); }
+.workspace-more-nav[open] > summary { color: var(--role-action, var(--action)); background: var(--accent-quiet); }
+.workspace-more-nav[open] > summary svg:last-child { transform: rotate(180deg); }
+.workspace-more-nav .workspace-link-group { display: grid; gap: var(--space-1); padding-inline-start: .4rem; }
+.workspace-more-nav .workspace-link-group a { min-height: 40px; font-size: .82rem; }
 .workspace-collapse { margin-top: auto; }
 .workspace-collapsed .workspace-sidebar :is(.workspace-brand strong, .workspace-links a span, .workspace-collapse span) {
   position: absolute;
@@ -86,6 +128,9 @@
   clip-path: inset(50%);
 }
 .workspace-collapsed .workspace-sidebar .workspace-links a { justify-content: center; padding-inline: 0; }
+.workspace-collapsed .workspace-more-nav > summary { justify-content: center; padding-inline: 0; }
+.workspace-collapsed .workspace-more-nav > summary span, .workspace-collapsed .workspace-more-nav > summary svg:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.workspace-collapsed .workspace-more-nav .workspace-link-group a { justify-content: center; padding-inline: 0; }
 .workspace-collapsed .workspace-collapse svg { transform: rotate(180deg); }
 .workspace-body, .workspace-main { min-width: 0; }
 .workspace-topbar {
@@ -103,9 +148,12 @@
 }
 .workspace-location { display: grid; flex: 1; min-width: 7rem; line-height: 1.35; }
 .workspace-location span { color: var(--text-secondary); font-size: .75rem; }
-.workspace-location strong { font-size: var(--text-sm); }
+.workspace-location strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); }
 .workspace-website-link { display: inline-flex; align-items: center; gap: .35rem; min-height: 40px; padding: .4rem .6rem; border: 1px solid var(--border); border-radius: var(--radius-sm); color: var(--text-secondary); text-decoration: none; font-size: .8rem; font-weight: 700; white-space: nowrap; }
 .workspace-website-link:hover { background: var(--surface-hover); color: var(--action); }
+.workspace-topbar-notifications { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 42px; min-height: 42px; padding: .35rem .5rem; border-radius: var(--radius-sm); color: var(--text-secondary); text-decoration: none; }
+.workspace-topbar-notifications:hover, .workspace-topbar-notifications[aria-current="page"] { color: var(--role-action, var(--action)); background: var(--accent-quiet); }
+.workspace-topbar-notifications .workspace-notification-count { position: absolute; top: 0; right: 0; min-width: 1.15rem; height: 1.15rem; padding-inline: .17rem; font-size: .64rem; }
 .workspace-organization-name { color: var(--text-secondary); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .workspace-org { width: min(15rem, 100%); }
 .workspace-account { position: relative; }
@@ -133,7 +181,9 @@
 }
 .workspace-account-panel p { margin: var(--space-2); overflow-wrap: anywhere; font-weight: 700; }
 .workspace-account-panel .ds-button { justify-content: flex-start; }
-.workspace-main { padding: clamp(.75rem, 2.4vw, 2.25rem); }
+.workspace-main { padding: clamp(.75rem, 2.4vw, 2.25rem); position: relative; isolation: isolate; }
+.workspace-role-emblem { position: absolute; z-index: -1; inset: .4rem 1.2rem auto auto; width: clamp(7rem, 16vw, 12rem); aspect-ratio: 1; color: var(--role-accent, var(--action)); opacity: .045; pointer-events: none; }
+.workspace-role-emblem svg { width: 100%; height: 100%; stroke-width: 1; }
 .workspace-main:focus { outline: none; }
 .workspace-main :is(.workspace-feature, .superadmin-page, .booking-page) { min-width: 0; }
 .workspace-feature { min-width: 0; }
@@ -223,6 +273,7 @@
   .workspace-org { order: 4; width: 100%; }
   .workspace-website-link { padding-inline: .5rem; }
   .workspace-website-link span { display: none; }
+  .workspace-topbar-notifications { margin-inline-start: auto; }
 }
 @keyframes workspace-drawer-in { from { opacity: 0; transform: translateX(-.75rem); } }
 @media (prefers-reduced-motion: reduce) {

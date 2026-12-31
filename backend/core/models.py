@@ -248,6 +248,7 @@ class NurseProfile(models.Model):
     license_number = models.CharField(max_length=100, unique=True)
     experience_years = models.PositiveSmallIntegerField(default=0)
     is_verified = models.BooleanField(default=False)
+    public_profile_visible = models.BooleanField(default=False)
 
     def __str__(self):
         return self.user.get_full_name() or self.user.username
@@ -794,6 +795,8 @@ class HealthcareStory(models.Model):
         Organization,
         on_delete=models.CASCADE,
         related_name="healthcare_stories",
+        null=True,
+        blank=True,
     )
     author = models.ForeignKey(
         "core.User",
@@ -1053,3 +1056,4 @@ from .governance_cases_models import GovernanceCase, GovernanceCaseEvent
 from .governance_verification_models import CredentialReview, OrganizationApplicationFollowup, VerificationDecision, VerificationEvidence
 from .platform_models import PlatformAnnouncement, PlatformAnnouncementRead, PlatformFeature, PlatformGrant, PlatformServiceCategory, PlatformSettings
 from .worker_models import ScheduledJobState
+from .community_models import CommunityBookmark, CommunityComment, CommunityReport, CommunityReaction, PublicHealthcareReview

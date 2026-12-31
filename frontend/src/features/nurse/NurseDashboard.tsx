@@ -1,5 +1,5 @@
 import { lazy } from "react";
-import { Activity, Building2, CheckCircle2, ClipboardList, Clock3, HeartPulse, UsersRound } from "lucide-react";
+import { Activity, Building2, CheckCircle2, ClipboardList, Clock3, UsersRound } from "lucide-react";
 import type { OrganizationSummary } from "../../app/useAccount";
 import { useProtectedResource } from "../../lib/protectedResource";
 import { Badge, ClinicalEmpty, ClinicalHeader, ClinicalLink, ClinicalResult, Metrics, Panel } from "../clinical/ClinicalUI";
@@ -10,6 +10,7 @@ const Account = lazy(() => import("../clinical/ClinicianAccount"));
 const StaffRoster = lazy(() => import("../organization/StaffRoster"));
 const Announcements = lazy(() => import("../organization/Announcements"));
 const Verification = lazy(() => import("../clinical/ProfessionalVerificationSubmission"));
+const ProfessionalArticles = lazy(() => import("../clinical/ProfessionalArticles"));
 
 type Overview = {
   stats: { pending_tasks: number; in_progress_tasks: number; completed_tasks: number; assigned_patients: number };
@@ -29,7 +30,7 @@ function NurseOverview({ organization, name }: { organization: OrganizationSumma
           <ClinicalLink secondary href={href("patient-care")}>Assigned patients</ClinicalLink>
         </div>
       </div>
-      <span className="clinical-hero-mark" aria-hidden="true"><HeartPulse size={72} strokeWidth={1.45} /></span>
+      <span className="clinical-hero-mark" aria-hidden="true"><ClipboardList size={72} strokeWidth={1.45} /></span>
     </section>
     <ClinicalResult {...resource} label="Loading assigned care…">
       {data && <>
@@ -58,6 +59,7 @@ export default function NurseDashboard(props: ClinicianWorkspaceProps) {
   const { organization, section, requestedId } = props;
   let content;
   if (section === "verification") content = <Verification role="NURSE" />;
+  else if (section === "articles") content = <ProfessionalArticles />;
   else if (section === "profile" || section === "settings") content = <Account role="NURSE" props={props} />;
   else if (!organization) content = <><ClinicalHeader title="Organization access unavailable" />
     <ClinicalEmpty title="An approved nurse membership is required to open assigned care." />

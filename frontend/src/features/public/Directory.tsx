@@ -84,7 +84,7 @@ function DirectoryContent({ kind, onBookDoctor, workspace = false, favoriteIds, 
   const locationRequestBody = origin ? JSON.stringify({
     ...Object.fromEntries(requestParams), latitude: origin.latitude, longitude: origin.longitude,
   }) : undefined;
-  const directoryPath = kind + "/?" + requestParams.toString();
+  const directoryPath = (kind === "stories" ? "community/feed/" : kind + "/") + "?" + requestParams.toString();
   const query = usePublicResource<Results<Doctor | Hospital | Story> & {
     page: number; page_size: number; has_next: boolean; has_previous: boolean;
   }>(directoryPath, workspace, locationRequestBody);
@@ -256,7 +256,9 @@ function DirectoryContent({ kind, onBookDoctor, workspace = false, favoriteIds, 
         : query.error ? <PublicStatus title={"Could not load " + kind} message={query.error} retry={query.retry} />
         : <>
           <div className="public-results-toolbar"><p className="public-result-count" role="status">{query.data?.count ?? ordered.length} {kind === "stories" ? "stories" : kind === "hospitals" ? "facilities" : "doctors"}</p>
-            {kind !== "stories" && <label className="public-sort-control">Sort by<select className="ds-control" value={filters.get("sort") ?? (origin ? "distance" : "relevance")} onChange={event => navigate(directoryHref(kind, { ...Object.fromEntries(filters), sort: event.currentTarget.value, page: "1" }, base))}>
+            {kind === "stories" ? <label className="public-sort-control">Sort by<select className="ds-control" value={filters.get("sort") ?? "recent"} onChange={event => navigate(directoryHref(kind, { ...Object.fromEntries(filters), sort: event.currentTarget.value, page: "1" }, base))}>
+              <option value="recent">Most recent</option><option value="popular">Most popular</option>
+            </select></label> : <label className="public-sort-control">Sort by<select className="ds-control" value={filters.get("sort") ?? (origin ? "distance" : "relevance")} onChange={event => navigate(directoryHref(kind, { ...Object.fromEntries(filters), sort: event.currentTarget.value, page: "1" }, base))}>
               <option value="relevance">Recommended</option>{origin && <option value="distance">Nearest</option>}<option value="top-rated">Top rated</option><option value="lowest-fee">Lowest fee</option>
             </select></label>}
           </div>

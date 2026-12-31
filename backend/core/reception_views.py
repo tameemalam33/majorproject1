@@ -18,6 +18,7 @@ from .views import get_active_local_user, invalid_clinical_payload
 class ReceptionVisitQuery(serializers.Serializer):
     date = serializers.DateField(required=False)
     status = serializers.ChoiceField(choices=Appointment.Status.choices, required=False)
+    appointment = serializers.IntegerField(min_value=1, max_value=2**63 - 1, required=False)
     page = serializers.IntegerField(min_value=1, max_value=1000, default=1)
 
 
@@ -83,6 +84,9 @@ def reception_appointments(request, organization_id):
     today = timezone.localdate(timezone=queue_timezone(organization.scheduling_timezone))
     day = data.get("date", today)
     visits = queue_scope(actor).filter(organization=organization, appointment_date=day)
+    if "appointment" in data:
+        visits = queue_scope(actor).filter(organization=organization, pk=data["appointment"])
+        day = visits.values_list("appointment_date", flat=True).first() or day
     counts = {item["status"]: item["n"] for item in visits.values("status").annotate(n=Count("pk"))}
     if "status" in data:
         visits = visits.filter(status=data["status"])

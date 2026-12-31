@@ -1,4 +1,4 @@
-import { Building2, CalendarDays, Newspaper, ShieldCheck, Stethoscope, Users } from "lucide-react";
+import { Building2, CalendarDays, ShieldCheck, Stethoscope, Users } from "lucide-react";
 import type { Role } from "../../app/routes";
 import { useProtectedResource } from "../../lib/protectedResource";
 import { Header, Panel, ResourceState, SectionLink } from "./AdminUI";
@@ -63,7 +63,7 @@ export default function AdminOverview({ title = "Platform Control Center" }: { t
   return <div className="sa-stack">
     <div className="sa-hero">
       <Header title={title}>Review organization, professional, account and service activity across Mediqo.</Header>
-      <span className="sa-hero-symbol"><Newspaper aria-hidden /></span>
+      <span className="sa-hero-symbol" aria-hidden="true"><ShieldCheck /></span>
     </div>
     <ResourceState {...query} label="Loading platform overview…">
       {query.data && <OverviewContent stats={query.data} />}

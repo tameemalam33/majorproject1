@@ -1,6 +1,7 @@
 
 from django.urls import include, path
 from . import reception_views, scheduling_views, views, workflow_views
+from . import community_views
 
 urlpatterns = [
     path("health/ready/", views.health_ready, name="health-ready"),
@@ -145,6 +146,20 @@ path(
     path("public/doctors/<int:doctor_id>/", views.public_doctor_detail, name="public-doctor-detail"),
     path("public/stories/", views.public_healthcare_stories, name="public-healthcare-stories"),
     path("public/stories/<int:story_id>/", views.public_healthcare_story_detail, name="public-healthcare-story-detail"),
+    path("community/feed/", community_views.community_feed, name="community-feed"),
+    path("public/community/feed/", community_views.community_feed, name="public-community-feed"),
+    path("community/articles/", community_views.professional_articles, name="professional-articles"),
+    path("community/articles/<int:story_id>/", community_views.professional_article_detail, name="professional-article-detail"),
+    path("community/stories/<int:story_id>/reaction/", community_views.community_reaction, name="community-reaction"),
+    path("community/stories/<int:story_id>/comments/", community_views.community_comments, name="community-comments"),
+    path("community/comments/<int:comment_id>/", community_views.community_comment_detail, name="community-comment-detail"),
+    path("community/stories/<int:story_id>/bookmark/", community_views.community_bookmark, name="community-bookmark"),
+    path("community/reports/", community_views.community_report, name="community-report"),
+    path("superadmin/community/moderation/", community_views.community_moderation, name="community-moderation"),
+    path("public/nurses/", community_views.public_nurses, name="public-nurses"),
+    path("public/nurses/<int:nurse_id>/", community_views.public_nurse_detail, name="public-nurse-detail"),
+    path("public/reviews/", community_views.public_healthcare_reviews, name="public-healthcare-reviews"),
+    path("patient/public-reviews/", community_views.patient_public_review_eligibility, name="patient-public-review-eligibility"),
     path("organization/<int:organization_id>/stories/", views.organization_stories, name="organization-stories"),
     path("organization/<int:organization_id>/stories/<int:story_id>/", views.organization_story_detail, name="organization-story-detail"),
     path("superadmin/stories/", views.superadmin_stories, name="superadmin-stories"),
