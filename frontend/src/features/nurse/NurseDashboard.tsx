@@ -1,5 +1,5 @@
 import { lazy } from "react";
-import { Activity, Building2, CheckCircle2, ClipboardList, Clock3, HeartPulse, UsersRound } from "lucide-react";
+import { Activity, Building2, CheckCircle2, ClipboardList, Clock3, UsersRound } from "lucide-react";
 import type { OrganizationSummary } from "../../app/useAccount";
 import { useProtectedResource } from "../../lib/protectedResource";
 import { Badge, ClinicalEmpty, ClinicalHeader, ClinicalLink, ClinicalResult, Metrics, Panel } from "../clinical/ClinicalUI";
@@ -29,7 +29,7 @@ function NurseOverview({ organization, name }: { organization: OrganizationSumma
           <ClinicalLink secondary href={href("patient-care")}>Assigned patients</ClinicalLink>
         </div>
       </div>
-      <span className="clinical-hero-mark" aria-hidden="true"><HeartPulse size={72} strokeWidth={1.45} /></span>
+      <span className="clinical-hero-mark" aria-hidden="true"><ClipboardList size={72} strokeWidth={1.45} /></span>
     </section>
     <ClinicalResult {...resource} label="Loading assigned care…">
       {data && <>

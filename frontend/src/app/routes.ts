@@ -41,7 +41,7 @@ export const workspaces = {
   },
   SUPER_ADMIN: {
     segment: "admin", label: "Platform administration", sections: {
-      overview: "Overview", organizations: "Organizations", users: "Users",
+      overview: "Overview", notifications: "Notifications", organizations: "Organizations", users: "Users",
       verification: "Professional verification", stories: "Story moderation", audit: "Security and audit",
       settings: "Platform controls", "home-care": "Home Care oversight", cases: "Complaints and incidents",
       analytics: "Platform analytics", health: "System health", announcements: "Announcements", "platform-access": "Platform access",
@@ -59,7 +59,7 @@ const superAdminSectionPermissions: Record<string, string> = {
 export function accessibleWorkspaceSections(role: Role, platformPermissions: readonly string[] = []) {
   const sections = Object.keys(workspaces[role].sections);
   if (role !== "SUPER_ADMIN") return sections;
-  return sections.filter(section => section === "overview" || platformPermissions.includes("OWNER")
+  return sections.filter(section => section === "overview" || section === "notifications" || platformPermissions.includes("OWNER")
     || platformPermissions.includes(superAdminSectionPermissions[section] ?? ""));
 }
 

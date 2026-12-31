@@ -1,5 +1,5 @@
 import { lazy, useState, type FormEvent } from "react";
-import { CalendarDays, ClipboardCheck, Clock3, ShieldCheck } from "lucide-react";
+import { Building2, CalendarCheck, CalendarDays, ClipboardCheck, Clock3, ShieldCheck } from "lucide-react";
 import { useLocation } from "../../app/navigation";
 import type { OrganizationSummary } from "../../app/useAccount";
 import { workspacePath } from "../../app/routes";
@@ -65,8 +65,16 @@ function ReceptionVisits({ organization, section }: { organization: Organization
   }
 
   return <div className="clinical-stack">
-    <ClinicalHeader title={overview ? "Reception overview" : isQueue ? "Patient check-in" : "Appointments"} description={organization.name}
-      actions={!isQueue && <Button onClick={() => { setEditing("new"); setMessage(""); }}>Book appointment</Button>} />
+    {overview ? <section className="clinical-hero reception-hero">
+      <div><p className="clinical-org"><Building2 size={17} aria-hidden="true" />{organization.name} · Front desk</p>
+        <h1>Today at reception</h1><p>Review arrivals, appointment requests, and the consultation queue.</p>
+        <div className="clinical-actions">
+          <ClinicalLink href={workspacePath("RECEPTIONIST", "check-in", organization.id)}><ClipboardCheck size={18} aria-hidden="true" />Open check-in</ClinicalLink>
+          <Button variant="outline" onClick={() => { setEditing("new"); setMessage(""); }}>Book appointment</Button>
+        </div>
+      </div><span className="clinical-hero-mark" aria-hidden="true"><CalendarCheck size={72} strokeWidth={1.45} /></span>
+    </section> : <ClinicalHeader title={isQueue ? "Patient check-in" : "Appointments"} description={organization.name}
+      actions={!isQueue && <Button onClick={() => { setEditing("new"); setMessage(""); }}>Book appointment</Button>} />}
     <WorkspaceToast message={message} onDismiss={() => setMessage("")} />
     <div className="ds-card clinical-filter">
       <label>Visit date<input className="ds-control" type="date" value={date || data?.date || ""}
@@ -147,6 +155,7 @@ function DeskBooking({ desk, organization, timezone, visit, onDismiss, onSaved }
 
   return <Dialog title={visit ? "Reschedule facility visit" : "Book a facility visit"} busy={action.busy} onDismiss={onDismiss}>
     <form className="ds-dialog-form" onSubmit={submit}>
+      {!visit && <p className="reception-booking-guidance">Assisted booking is available for active patient accounts. Match the account email and phone before requesting a slot; walk-in check-in stays linked to the same verified patient record.</p>}
       {visit ? <p>{visit.patient_name} · {visit.doctor_name}</p> : <ClinicalResult {...doctors} label="Loading verified doctors…">
         <label>Doctor<select className="ds-control" value={doctor || ""} required disabled={action.busy}
           onChange={event => { setDoctor(Number(event.target.value)); setSlot(undefined); }}>

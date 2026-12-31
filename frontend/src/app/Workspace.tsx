@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity, Bell, Building2, CalendarDays, ChevronDown, ChevronsLeft, Clock3, ClipboardList,
-  FileHeart, Globe2, HeartPulse, House, LayoutDashboard, Menu, Moon, Newspaper, Pill, ScrollText, Settings, ShieldCheck, Sun,
+  CalendarCheck, FileHeart, Globe2, HeartPulse, House, LayoutDashboard, Menu, Moon, Newspaper, Pill, ScrollText, Settings, ShieldCheck, Sun,
   Stethoscope, UserRound, Users, X,
 } from "lucide-react";
 import { Button } from "../components/ui";
 import { BrandLogo } from "../components/BrandLogo";
 import { followLink } from "./navigation";
-import { accessibleWorkspaceSections, patientNavigation, workspaces, workspacePath, type Role } from "./routes";
+import { accessibleWorkspaceSections, workspaces, workspacePath, type Role } from "./routes";
 import { useProtectedResource } from "../lib/protectedResource";
 
 const icons = {
@@ -28,16 +28,30 @@ const icons = {
   "home-care": House, "home-care-configuration": Settings, "home-care-analytics": Activity,
 };
 
+const roleNavigation: Record<Role, { main: string[]; more: string[] }> = {
+  PATIENT: { main: ["overview", "doctors", "hospitals", "appointments", "vault", "home-care", "feedback"], more: ["records", "prescriptions", "medication-reminders", "follow-ups", "health-trends", "access-control", "emergency-profile", "profile", "settings"] },
+  DOCTOR: { main: ["overview", "appointments", "queue", "patients", "availability", "home-care"], more: ["templates", "staff-roster", "announcements", "profile", "settings", "verification"] },
+  NURSE: { main: ["overview", "assignments", "patient-care", "home-care"], more: ["staff-roster", "announcements", "profile", "settings", "verification"] },
+  RECEPTIONIST: { main: ["overview", "appointments", "check-in", "home-care", "staff-roster"], more: ["announcements", "settings"] },
+  ORGANIZATION_ADMIN: { main: ["overview", "staff", "staff-invitations", "departments", "appointments", "home-care", "profile", "analytics"], more: ["home-care-configuration", "home-care-analytics", "availability", "staff-roster", "announcements", "complaints", "stories", "settings"] },
+  SUPER_ADMIN: { main: ["overview", "organizations", "verification", "users", "cases", "stories", "analytics", "health"], more: ["audit", "settings", "announcements", "home-care", "platform-access"] },
+};
+
+const roleMarks = {
+  PATIENT: HeartPulse, DOCTOR: Stethoscope, NURSE: ClipboardList,
+  ORGANIZATION_ADMIN: Building2, RECEPTIONIST: CalendarCheck, SUPER_ADMIN: ShieldCheck,
+} satisfies Record<Role, typeof HeartPulse>;
+
 function WorkspaceBrand() {
   return <a className="workspace-brand" href="/" onClick={event => followLink(event)} aria-label="Mediqo home">
     <BrandLogo className="workspace-brand-mark" /><strong>Mediqo</strong>
   </a>;
 }
 
-function NotificationNavigationLink({ href, active, close }: { href: string; active: boolean; close?: () => void }) {
+function NotificationNavigationLink({ href, active, close, className }: { href: string; active: boolean; close?: () => void; className?: string }) {
   const resource = useProtectedResource<{ unread_count: number }>("/notifications/?summary=true");
   const count = resource.data?.unread_count ?? 0;
-  return <a href={href} aria-current={active ? "page" : undefined}
+  return <a className={className} href={href} aria-current={active ? "page" : undefined}
     aria-label={count ? `Notifications, ${count} unread` : "Notifications"}
     onClick={event => followLink(event, close)}>
     <Bell size={19} aria-hidden="true" /><span>Notifications</span>
@@ -60,6 +74,7 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
   children: ReactNode;
 }) {
   const workspace = workspaces[role];
+  const RoleMark = roleMarks[role];
   const sections: Record<string, string> = workspace.sections;
   const visibleSections = accessibleWorkspaceSections(role, platformPermissions);
   const [collapsed, setCollapsed] = useState(false);
@@ -86,12 +101,8 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
     return () => desktop.removeEventListener("change", closeDrawer);
   }, []);
 
-  const navigation = (close?: () => void) => (
-    <nav className="workspace-links" aria-label={workspace.label}>
-      {(role === "PATIENT" ? patientNavigation : [["", visibleSections]] as const).map(([group, ids]) =>
-        <div className="workspace-link-group" key={group}>
-          {group && <p>{group}</p>}
-          {ids.map(id => {
+  const navigation = (close?: () => void) => {
+    const renderLinks = (ids: readonly string[]) => ids.map(id => {
         if (!visibleSections.includes(id)) return null;
         const label = sections[id];
         const Icon = icons[id as keyof typeof icons];
@@ -105,10 +116,17 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
             <span>{label}</span>
           </a>
         );
-          })}
-        </div>)}
-    </nav>
-  );
+    });
+    const mainIds = roleNavigation[role].main;
+    const moreIds = roleNavigation[role].more;
+    return <nav className="workspace-links" aria-label={workspace.label}>
+      <div className="workspace-link-group">{renderLinks(mainIds)}</div>
+      {moreIds.some(id => visibleSections.includes(id)) && <details className="workspace-more-nav">
+        <summary><Settings size={19} aria-hidden="true" /><span>More workspace tools</span><ChevronDown size={15} aria-hidden="true" /></summary>
+        <div className="workspace-link-group">{renderLinks(moreIds)}</div>
+      </details>}
+    </nav>;
+  };
 
   return (
     <div className={`workspace${collapsed ? " workspace-collapsed" : ""}`} data-theme={theme} data-role={role}>
@@ -132,6 +150,8 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
           <a className="workspace-website-link" href="/" aria-label="Visit Mediqo website" onClick={event => followLink(event)}>
             <Globe2 size={17} aria-hidden="true" /><span>Explore Mediqo</span>
           </a>
+          <NotificationNavigationLink className="workspace-topbar-notifications" href={workspacePath(role, "notifications", organizationId)}
+            active={section === "notifications"} />
           <Button variant="ghost" icon className="workspace-theme-toggle" onClick={onToggleTheme}
             aria-label={theme === "dark" ? "Use light theme" : "Use dark theme"}>
             {theme === "dark" ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
@@ -156,7 +176,9 @@ export default function Workspace({ role, section, name, theme, onToggleTheme, o
             </div>
           </details>
         </header>
-        <main className="workspace-main" id="workspace-main" tabIndex={-1} ref={main}>{children}</main>
+        <main className="workspace-main" id="workspace-main" tabIndex={-1} ref={main}>
+          <span className="workspace-role-emblem" aria-hidden="true"><RoleMark /></span>{children}
+        </main>
       </div>
       <dialog className="workspace-drawer" aria-label="Workspace navigation" ref={drawer}>
         <div className="workspace-drawer-head">

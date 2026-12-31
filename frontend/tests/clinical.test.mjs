@@ -1,6 +1,6 @@
 import { deepEqual, equal, throws } from "node:assert/strict";
 import { test } from "node:test";
-import { readRoute } from "../src/app/routes.ts";
+import { readRoute, workspacePath } from "../src/app/routes.ts";
 import { appointmentActions, clinicalHref, hasCareEncounter, idFromQuery, scopedApi, vitalMeasurements } from "../src/features/clinical/clinicalData.ts";
 import { notificationDetailQuery, notificationSection } from "../src/features/clinical/notificationDestination.mjs";
 
@@ -15,6 +15,19 @@ test("clinician routes preserve facility context and legacy addresses", () => {
   equal(readRoute("/workspace/doctor/prescriptions").section, "records");
   equal(readRoute("/workspace/nurse/patient-care?organization=0").page, "missing");
   equal(readRoute("/workspace/patient/overview?organization=3").page, "missing");
+});
+
+test("public entry points and role notification destinations preserve workspace context", () => {
+  equal(readRoute("/").page, "home");
+  deepEqual(readRoute("/stories"), { page: "directory", kind: "stories" });
+  for (const role of ["PATIENT", "DOCTOR", "NURSE", "RECEPTIONIST", "ORGANIZATION_ADMIN", "SUPER_ADMIN"]) {
+    const organizationScoped = ["DOCTOR", "NURSE", "RECEPTIONIST", "ORGANIZATION_ADMIN"].includes(role);
+    const destination = readRoute(workspacePath(role, "notifications", organizationScoped ? 23 : undefined));
+    equal(destination.page, "workspace");
+    equal(destination.role, role);
+    equal(destination.section, "notifications");
+    equal(destination.organizationId, organizationScoped ? 23 : null);
+  }
 });
 
 test("query helpers preserve the explicit facility and reject malformed IDs", () => {
