@@ -331,8 +331,8 @@ class HealthcareStorySerializer(serializers.ModelSerializer):
 
 
 class PublicHealthcareStorySerializer(serializers.ModelSerializer):
-    organization_name = serializers.CharField(source="organization.name")
-    organization_city = serializers.CharField(source="organization.city")
+    organization_name = serializers.CharField(source="organization.name", allow_null=True, default=None)
+    organization_city = serializers.CharField(source="organization.city", allow_null=True, default=None)
 
     class Meta:
         model = HealthcareStory
@@ -475,7 +475,7 @@ class PublicOrganizationDetailSerializer(serializers.ModelSerializer):
         return results
 
     def get_active_stories(self, obj):
-        stories = visible_healthcare_stories(obj.healthcare_stories.all())[:5]
+        stories = visible_healthcare_stories(obj.healthcare_stories.select_related("organization", "author").all())[:5]
         return PublicHealthcareStorySerializer(stories, many=True).data
 
 

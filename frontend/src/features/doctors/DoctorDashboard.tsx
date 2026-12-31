@@ -14,6 +14,7 @@ const PrescriptionTemplates = lazy(() => import("./PrescriptionTemplates"));
 const StaffRoster = lazy(() => import("../organization/StaffRoster"));
 const Announcements = lazy(() => import("../organization/Announcements"));
 const Verification = lazy(() => import("../clinical/ProfessionalVerificationSubmission"));
+const ProfessionalArticles = lazy(() => import("../clinical/ProfessionalArticles"));
 
 type Overview = {
   doctor: { specialization: string };
@@ -84,6 +85,7 @@ export default function DoctorDashboard(props: ClinicianWorkspaceProps & { onNam
   if (section === "verification") content = <Verification role="DOCTOR" />;
   else if (section === "profile" || section === "settings") content = <Account role="DOCTOR" props={props} onNameChange={props.onNameChange} />;
   else if (section === "templates") content = <PrescriptionTemplates />;
+  else if (section === "articles") content = <ProfessionalArticles />;
   else if (!organization) content = <><ClinicalHeader title="Organization access unavailable" />
     <ClinicalEmpty title="An approved doctor membership is required to open clinical work." />
     {requestedId !== null && props.organizations.length > 0 && <div><ClinicalLink href={clinicalHref("DOCTOR", section)}>Open my organization</ClinicalLink></div>}</>;

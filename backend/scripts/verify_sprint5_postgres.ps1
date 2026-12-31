@@ -15,7 +15,7 @@ $runId = [Guid]::NewGuid().ToString("N")
 $ownedRoot = Join-Path $tempRoot "mediqo-sprint5-verify-$runId"
 $clusterPath = Join-Path $ownedRoot "data"
 $settingsPath = Join-Path $ownedRoot "sprint_settings.py"
-$evidenceRoot = Join-Path (Join-Path $repositoryRoot "reports\phase-7\postgres") $runId
+$evidenceRoot = Join-Path $tempRoot "mediqo-phase5-verify-evidence-$runId"
 $transcriptPath = Join-Path $evidenceRoot "session.txt"
 $serverLogPath = Join-Path $evidenceRoot "postgres.log"
 $resultPath = Join-Path $evidenceRoot "results.json"
@@ -26,8 +26,12 @@ $pgDump = Join-Path $PostgresBin "pg_dump.exe"
 $pgRestore = Join-Path $PostgresBin "pg_restore.exe"
 $psql = Join-Path $PostgresBin "psql.exe"
 $listenPort = 0
+$testDatabaseName = "test_mediqo_sprint5_$($runId.Substring(0, 12))"
 $serverStarted = $false
 $runStartedAt = [DateTimeOffset]::UtcNow
+$databaseEnvNames = @("DATABASE_URL", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD", "PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD", "PGSERVICE", "PGSERVICEFILE", "PGSSLMODE", "MEDIQO_DISPOSABLE_TEST_DB", "MEDIQO_EXPECTED_TEST_DB_HOST", "MEDIQO_EXPECTED_TEST_DB_PORT", "MEDIQO_EXPECTED_TEST_DB_NAME")
+$previousDatabaseEnv = @{}
+foreach ($name in $databaseEnvNames) { $previousDatabaseEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
 $results = [ordered]@{
     run_id = $runId
     started_at_utc = $runStartedAt.ToString("o")
@@ -35,7 +39,7 @@ $results = [ordered]@{
     port = $null
     cluster_path = $clusterPath
     migration_from = "0016_sprint4_home_care"
-    migration_to = "0022_public_discovery_indexes"
+    migration_to = "0023_community_and_public_reviews"
     migration_rehearsal = "not_run"
     owner_bootstrap = "not_run"
     migration_consistency = "not_run"
@@ -114,6 +118,23 @@ try {
     $listener.Stop()
     $results.port = $listenPort
 
+    # Explicitly override every Django/libpq database selector for this child
+    # process. Never rely on DATABASE_URL alone: config.settings prefers DB_HOST.
+    $env:DB_HOST = "127.0.0.1"
+    $env:DB_PORT = "$listenPort"
+    $env:DB_NAME = "postgres"
+    $env:DB_USER = "mediqo_sprint5"
+    $env:DB_PASSWORD = ""
+    $env:DATABASE_URL = "postgresql://mediqo_sprint5@127.0.0.1:$listenPort/postgres?sslmode=disable"
+    $env:PGHOST = "127.0.0.1"
+    $env:PGPORT = "$listenPort"
+    $env:PGDATABASE = "postgres"
+    $env:PGUSER = "mediqo_sprint5"
+    $env:PGPASSWORD = ""
+    $env:PGSERVICE = ""
+    $env:PGSERVICEFILE = ""
+    $env:PGSSLMODE = "disable"
+
     Invoke-CheckedProcess -FilePath $initDb -ArgumentList @("-D", $clusterPath, "-U", "mediqo_sprint5", "-A", "trust", "-E", "UTF8") `
         -WorkingDirectory $ownedRoot -TimeoutSeconds 120 | Out-Null
     Write-Output "Stage: fresh PostgreSQL 17 cluster initialized."
@@ -130,7 +151,7 @@ DATABASES = {
         "PORT": "$listenPort",
         "CONN_MAX_AGE": 0,
         "OPTIONS": {"sslmode": "disable"},
-        "TEST": {"NAME": "test_mediqo_sprint5_verification"},
+        "TEST": {"NAME": "$testDatabaseName"},
     },
 }
 SUPABASE_URL = "https://auth.synthetic.invalid"
@@ -180,9 +201,17 @@ from django.db import connection
 from pathlib import Path
 import os
 assert connection.vendor == "postgresql"
+assert settings.DATABASES["default"]["ENGINE"] == "django.db.backends.postgresql"
 assert connection.settings_dict["HOST"] == "127.0.0.1"
 assert int(connection.settings_dict["PORT"]) == int(os.environ["SPRINT5_EXPECTED_PORT"])
+assert connection.settings_dict["NAME"] == "postgres"
+assert connection.settings_dict["USER"] == "mediqo_sprint5"
+assert os.environ["DB_HOST"] == "127.0.0.1"
+assert os.environ["PGHOST"] == "127.0.0.1"
 with connection.cursor() as cursor:
+    cursor.execute("SELECT inet_server_addr()::text, inet_server_port()")
+    server_host, server_port = cursor.fetchone()
+    assert server_host.split("/")[0] == "127.0.0.1" and server_port == int(os.environ["SPRINT5_EXPECTED_PORT"]), (server_host, server_port)
     cursor.execute("SHOW data_directory")
     actual = Path(cursor.fetchone()[0]).resolve()
     expected = Path(os.environ["SPRINT5_EXPECTED_DATA"]).resolve()
@@ -192,6 +221,10 @@ print("Django target verified against the unique disposable PostgreSQL cluster."
     $env:SPRINT5_EXPECTED_PORT = "$listenPort"
     $env:SPRINT5_EXPECTED_DATA = $clusterPath
     Invoke-DjangoCode -Code $connectionCheck | Out-Host
+    $env:MEDIQO_DISPOSABLE_TEST_DB = "verified"
+    $env:MEDIQO_EXPECTED_TEST_DB_HOST = "127.0.0.1"
+    $env:MEDIQO_EXPECTED_TEST_DB_PORT = "$listenPort"
+    $env:MEDIQO_EXPECTED_TEST_DB_NAME = $testDatabaseName
     Write-Output "Stage: Django connection target verified."
 
     Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0016_sprint4_home_care", "--noinput") `
@@ -205,9 +238,9 @@ user = User.objects.create_user(username=username, email=username + "@example.in
 print("Synthetic pre-0017 platform owner created for migration rehearsal.")
 '@
     Invoke-DjangoCode -Code $seed | Out-Host
-    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0022_public_discovery_indexes", "--noinput") `
+    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0023_community_and_public_reviews", "--noinput") `
         -WorkingDirectory $backendRoot -TimeoutSeconds 240 | Out-Host
-    Write-Output "Stage: migrations through 0022 applied."
+    Write-Output "Stage: migrations through 0023 applied."
     $verify = @'
 from core.models import PlatformGrant, PlatformSettings, User
 from core.platform_models import PlatformPermission
@@ -324,6 +357,9 @@ catch {
     throw
 }
 finally {
+    # Preserve the diagnostic record even when the owned temporary cluster or
+    # an earlier output path was removed after a partial setup failure.
+    New-Item -ItemType Directory -Path $evidenceRoot -Force -ErrorAction SilentlyContinue | Out-Null
     $isRunning = $false
     if (Test-Path -LiteralPath $clusterPath) {
         try {
@@ -355,6 +391,9 @@ finally {
         $results | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $resultPath -Encoding UTF8
     }
     Remove-Item Env:DJANGO_SETTINGS_MODULE, Env:PYTHONPATH, Env:SPRINT5_EXPECTED_PORT, Env:SPRINT5_EXPECTED_DATA -ErrorAction SilentlyContinue
+    foreach ($name in $databaseEnvNames) {
+        [Environment]::SetEnvironmentVariable($name, $previousDatabaseEnv[$name], "Process")
+    }
     Stop-Transcript -ErrorAction SilentlyContinue | Out-Null
     Write-Output "Evidence directory: $evidenceRoot"
     Write-Output "Results: $resultPath"

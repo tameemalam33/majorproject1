@@ -10,6 +10,8 @@ test("public directories, profiles and onboarding survive direct navigation", ()
     equal(readRoute("/" + kind + "/-1").page, "missing");
     equal(readRoute("/" + kind + "/9007199254740992").page, "missing");
   }
+  deepStrictEqual(readRoute("/nurses/42"), { page: "public-profile", kind: "nurses", id: 42 });
+  equal(readRoute("/nurses").page, "missing");
   equal(readRoute("/organizations/apply").page, "organization-apply");
   equal(readRoute("/sign-in?mode=recover").page, "sign-in");
 });

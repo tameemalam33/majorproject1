@@ -10,6 +10,7 @@ const Account = lazy(() => import("../clinical/ClinicianAccount"));
 const StaffRoster = lazy(() => import("../organization/StaffRoster"));
 const Announcements = lazy(() => import("../organization/Announcements"));
 const Verification = lazy(() => import("../clinical/ProfessionalVerificationSubmission"));
+const ProfessionalArticles = lazy(() => import("../clinical/ProfessionalArticles"));
 
 type Overview = {
   stats: { pending_tasks: number; in_progress_tasks: number; completed_tasks: number; assigned_patients: number };
@@ -58,6 +59,7 @@ export default function NurseDashboard(props: ClinicianWorkspaceProps) {
   const { organization, section, requestedId } = props;
   let content;
   if (section === "verification") content = <Verification role="NURSE" />;
+  else if (section === "articles") content = <ProfessionalArticles />;
   else if (section === "profile" || section === "settings") content = <Account role="NURSE" props={props} />;
   else if (!organization) content = <><ClinicalHeader title="Organization access unavailable" />
     <ClinicalEmpty title="An approved nurse membership is required to open assigned care." />

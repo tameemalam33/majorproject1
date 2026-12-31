@@ -50,6 +50,23 @@ export interface Story {
   organization_name: string;
   organization_city: string;
   published_at: string | null;
+  likes?: number;
+  comments?: number;
+  liked?: boolean;
+  bookmarked?: boolean;
+  author?: { id: number; profile_id: number | null; name: string; role: string } | null;
+}
+
+export interface NursePublicProfile {
+  id: number;
+  name: string;
+  qualification: string;
+  experience_years: number;
+  is_verified: boolean;
+  organizations: { id: number; name: string; city: string }[];
+  articles: { id: number; title: string; published_at: string | null }[];
+  rating_average: number | null;
+  rating_count: number;
 }
 
 export interface HospitalProfile {

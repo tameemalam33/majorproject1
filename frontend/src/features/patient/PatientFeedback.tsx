@@ -82,6 +82,7 @@ export default function PatientFeedback() {
         <RatingList rows={feedback.data?.feedback ?? []} />
       </ClinicalResult>
     </Panel>
+    <PublicReviewPanel />
     <Panel title="Private complaints" icon={MessageSquare} action={<Button variant="outline" disabled={!complaints.data?.appointments.length}
       onClick={() => setMode("complaint")}>Submit a complaint</Button>}>
       <ClinicalResult {...complaints} label="Loading complaints…">
@@ -117,4 +118,56 @@ export default function PatientFeedback() {
       </form>
     </Dialog>}
   </div>;
+}
+
+type PublicInteraction = { appointment_id: number; date: string; targets: { type: "doctor" | "nurse" | "organization"; id: number; name: string }[] };
+type SubmittedPublicReview = { id: number; appointment_id: number; target: "doctor" | "nurse" | "organization"; target_id: number; rating: number; status: string; moderation_reason: string };
+
+function PublicReviewPanel() {
+  const query = useProtectedResource<{ eligible_interactions: PublicInteraction[]; submitted_reviews: SubmittedPublicReview[] }>("/patient/public-reviews/");
+  const [selected, setSelected] = useState("");
+  const [message, setMessage] = useState("");
+  const action = useClinicalAction();
+  const options = (query.data?.eligible_interactions ?? []).flatMap(item => item.targets.map(target => ({ ...target, appointment_id: item.appointment_id, date: item.date })));
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const target = options.find(option => `${option.appointment_id}:${option.type}:${option.id}` === selected);
+    const form = new FormData(event.currentTarget);
+    if (!target) { action.setError("Choose a completed visit and provider."); return; }
+    void action.run(signal => protectedRequest<{ id: number; status: string }>("/public/reviews/", { signal, method: "POST", body: JSON.stringify({
+      appointment_id: target.appointment_id, target: target.type, target_id: target.id,
+      rating: Number(form.get("rating")), body: String(form.get("body") ?? "").trim(),
+      public_consent_confirmed: form.get("public_consent_confirmed") === "on",
+    }) }), result => {
+      if (!result.id || result.status !== "PENDING_REVIEW") { action.setError("The review submission could not be confirmed."); return; }
+      query.reload(); setSelected(""); setMessage("Review submitted for a fair platform moderation check.");
+    });
+  }
+  return <Panel title="Public verified reviews" icon={MessageSquare}>
+    <p>Share a rating about a completed visit. Reviews are checked for eligibility and moderated before they appear publicly.</p>
+    <WorkspaceToast message={message} onDismiss={() => setMessage("")} />
+    <ClinicalResult {...query} label="Loading eligible completed visits…">
+      <div className="clinical-stack">
+      {query.data?.submitted_reviews.length ? <section className="clinical-stack" aria-label="Submitted public reviews">
+        <h3>Your submitted reviews</h3>
+        <ul className="clinical-list">{query.data.submitted_reviews.map(review => <li key={review.id}>
+          <div className="clinical-titlebar"><strong>{review.rating} / 5 · {review.target}</strong><Badge status={review.status} /></div>
+          {review.moderation_reason && <p className="clinical-observations">Moderator feedback: {review.moderation_reason}</p>}
+          {review.status === "REJECTED" && <p>You can edit and resubmit this review below.</p>}
+        </li>)}</ul>
+      </section> : null}
+      {options.length ? <form className="clinical-stack clinical-form" onSubmit={submit}>
+        <label>Completed visit and provider<select className="ds-control" required value={selected} onChange={event => setSelected(event.currentTarget.value)}>
+          <option value="">Choose a completed visit</option>{options.map(option => <option key={`${option.appointment_id}:${option.type}:${option.id}`} value={`${option.appointment_id}:${option.type}:${option.id}`}>
+            {displayDate(option.date)} · {option.name} ({option.type === "organization" ? "facility" : option.type})
+          </option>)}</select></label>
+        <label>Rating<select className="ds-control" name="rating" required defaultValue=""><option value="">Choose 1–5</option>{[5, 4, 3, 2, 1].map(value => <option key={value} value={value}>{value} out of 5</option>)}</select></label>
+        <label>Written review (optional)<textarea className="ds-control" name="body" maxLength={2000} rows={4} placeholder="Describe your experience without including private medical details." /></label>
+        <label className="clinical-consent"><input type="checkbox" name="public_consent_confirmed" required /> I agree that this review may be published publicly without showing my identity, after moderation.</label>
+        <Feedback error={action.error} />
+        <div><Button type="submit" busy={action.busy}>{query.data?.submitted_reviews.some(review => review.status === "REJECTED" && options.some(option => option.appointment_id === review.appointment_id && option.type === review.target && option.id === review.target_id)) ? "Submit or resubmit for moderation" : "Submit for moderation"}</Button></div>
+      </form> : !query.data?.submitted_reviews.length ? <ClinicalEmpty title="No completed visit is available to review">A provider can be reviewed after a completed interaction.</ClinicalEmpty> : null}
+      </div>
+    </ClinicalResult>
+  </Panel>;
 }

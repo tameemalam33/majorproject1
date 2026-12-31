@@ -50,6 +50,7 @@ from .models import (
     VaultStorageOperation,
 )
 from .patient_hub_models import AppointmentFeedback
+from .community_models import PublicHealthcareReview
 from .serializers import (
     PatientVitalsSerializer,
     ConsultationNoteSerializer,
@@ -623,9 +624,25 @@ def public_doctors(request):
         (F("service_rating") + F("waiting_rating") + F("professionalism_rating")) / Value(3.0),
         output_field=FloatField(),
     )))['prior'] or 0
+    public_rating_rows = PublicHealthcareReview.objects.filter(
+        doctor_id=OuterRef("pk"), status=PublicHealthcareReview.Status.PUBLISHED,
+    ).order_by().values("doctor_id").annotate(
+        review_count=Count("pk"), rating_average=Avg("rating"),
+    )
     doctors = doctors.annotate(
-        rating_count=Coalesce(Subquery(rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
-        rating_average=Subquery(rating_rows.values("rating_average")[:1], output_field=FloatField()),
+        legacy_rating_count=Coalesce(Subquery(rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
+        legacy_rating_average=Subquery(rating_rows.values("rating_average")[:1], output_field=FloatField()),
+        public_rating_count=Coalesce(Subquery(public_rating_rows.values("review_count")[:1], output_field=IntegerField()), Value(0)),
+        public_rating_average=Subquery(public_rating_rows.values("rating_average")[:1], output_field=FloatField()),
+    ).annotate(
+        rating_count=F("legacy_rating_count") + F("public_rating_count"),
+        rating_average=Case(
+            When(rating_count__gt=0, then=ExpressionWrapper(
+                (Coalesce(F("legacy_rating_average"), Value(0.0)) * F("legacy_rating_count") +
+                 Coalesce(F("public_rating_average"), Value(0.0)) * F("public_rating_count")) /
+                (F("legacy_rating_count") + F("public_rating_count")), output_field=FloatField(),
+            )), default=Value(None), output_field=FloatField(),
+        ),
     ).annotate(
         rating_score=ExpressionWrapper(
             (F("rating_count") * F("rating_average") + Value(5.0 * float(overall_prior)))
