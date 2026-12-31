@@ -39,7 +39,7 @@ $results = [ordered]@{
     port = $null
     cluster_path = $clusterPath
     migration_from = "0016_sprint4_home_care"
-    migration_to = "0023_community_and_public_reviews"
+    migration_to = "0024_public_review_aggregate_indexes"
     migration_rehearsal = "not_run"
     owner_bootstrap = "not_run"
     migration_consistency = "not_run"
@@ -238,9 +238,9 @@ user = User.objects.create_user(username=username, email=username + "@example.in
 print("Synthetic pre-0017 platform owner created for migration rehearsal.")
 '@
     Invoke-DjangoCode -Code $seed | Out-Host
-    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0023_community_and_public_reviews", "--noinput") `
+    Invoke-CheckedProcess -FilePath $pythonPath -ArgumentList @("manage.py", "migrate", "core", "0024_public_review_aggregate_indexes", "--noinput") `
         -WorkingDirectory $backendRoot -TimeoutSeconds 240 | Out-Host
-    Write-Output "Stage: migrations through 0023 applied."
+    Write-Output "Stage: migrations through 0024 applied."
     $verify = @'
 from core.models import PlatformGrant, PlatformSettings, User
 from core.platform_models import PlatformPermission

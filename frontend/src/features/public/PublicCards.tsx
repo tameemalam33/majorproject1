@@ -1,11 +1,10 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowRight, BadgeCheck, Bookmark, Building2, CalendarDays, FileText, Heart, MapPin, MessageCircle, Star, Stethoscope, UserRound } from "lucide-react";
 import { Button } from "../../components/ui";
 import { locationLabel, safeImageUrl, type Doctor, type Hospital, type Story } from "./data";
 import { PublicLink } from "./PublicLayout";
 import { patientRequest } from "../patient/patientRequest";
 import { API_URL } from "../../lib/api";
-import { sessionSnapshot } from "../../lib/session";
 
 export function PublicImage({ url, fallback, className }: { url?: string; fallback: ReactNode; className: string }) {
   const source = safeImageUrl(url);
@@ -95,17 +94,6 @@ export function StoryCard({ story }: { story: Story }) {
   const [replyTo, setReplyTo] = useState<number>();
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (!sessionSnapshot()) return;
-    let current = true;
-    void Promise.all([
-      patientRequest<{ liked: boolean; count: number }>(`/community/stories/${story.id}/reaction/`),
-      patientRequest<{ story_ids: number[] }>(`/community/stories/${story.id}/bookmark/`),
-    ]).then(([reaction, bookmarks]) => {
-      if (current) { setLiked(reaction.liked); setLikes(reaction.count); setBookmarked(bookmarks.story_ids.includes(story.id)); }
-    }).catch(() => { /* Public reading stays available if the signed-in session expired. */ });
-    return () => { current = false; };
-  }, [story.id]);
   async function react() {
     if (busy) return;
     setBusy(true); setNotice("");

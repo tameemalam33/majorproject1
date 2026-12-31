@@ -102,4 +102,9 @@ class PublicHealthcareReview(models.Model):
             models.UniqueConstraint(fields=("appointment", "nurse"), condition=models.Q(nurse__isnull=False), name="review_appt_nurse_unique"),
             models.UniqueConstraint(fields=("appointment", "organization"), condition=models.Q(organization__isnull=False), name="review_appt_org_unique"),
         ]
-        indexes = [models.Index(fields=("status", "created_at"), name="review_moderation_queue_idx")]
+        indexes = [
+            models.Index(fields=("status", "created_at"), name="review_moderation_queue_idx"),
+            models.Index(fields=("doctor", "status"), name="pubreview_doct_status_idx"),
+            models.Index(fields=("nurse", "status"), name="pubreview_nurse_status_idx"),
+            models.Index(fields=("organization", "status"), name="pubreview_org_status_idx"),
+        ]

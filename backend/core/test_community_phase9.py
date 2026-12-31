@@ -1,5 +1,7 @@
 from django.test import TestCase
 from django.utils import timezone
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from .community_models import CommunityBookmark, CommunityComment, CommunityReaction, CommunityReport
 from .models import Appointment, HealthcareStory, NurseProfile, OrganizationMembership, User
@@ -26,6 +28,19 @@ class CommunityWorkflowTests(Phase51BFixtures, TestCase):
         self.assertEqual(response.data["results"][0]["id"], popular.pk)
         self.assertEqual(response.data["results"][0]["likes"], 1)
         self.assertTrue(response.data["has_next"])
+
+    def test_authenticated_feed_query_count_does_not_grow_per_story(self):
+        stories = [self.story]
+        stories.extend(HealthcareStory.objects.create(
+            organization=self.org, author=self.admin, title=f"Synthetic feed item {index}", description="Content",
+            status=HealthcareStory.Status.PUBLISHED, moderated_by=self.superadmin, published_at=timezone.now(),
+        ) for index in range(8))
+        CommunityReaction.objects.create(story=stories[-1], user=self.patient)
+        with CaptureQueriesContext(connection) as captured:
+            response = self.request("get", "/api/community/feed/?page_size=12", self.patient)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertTrue(any(row["liked"] for row in response.data["results"]))
+        self.assertLessEqual(len(captured), 6, [query["sql"] for query in captured])
 
     def test_reactions_bookmarks_comments_reports_persist_and_scope(self):
         reaction = f"/api/community/stories/{self.story.pk}/reaction/"
@@ -142,3 +157,18 @@ class CommunityWorkflowTests(Phase51BFixtures, TestCase):
         nurse.is_verified = False
         nurse.save(update_fields=["is_verified"])
         self.assertEqual(self.request("get", f"/api/public/nurses/{nurse.pk}/").status_code, 404)
+
+    def test_public_nurse_directory_prefetches_organization_affiliations(self):
+        for index in range(6):
+            nurse_user = self.user(f"nurse-directory-{index}", User.Role.NURSE)
+            NurseProfile.objects.create(user=nurse_user, qualification="RN", license_number=f"nurse-directory-{index}",
+                is_verified=True, public_profile_visible=True)
+            OrganizationMembership.objects.create(user=nurse_user, organization=self.org, role=User.Role.NURSE, is_active=True)
+        with CaptureQueriesContext(connection) as captured:
+            response = self.request("get", "/api/public/nurses/")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(len(response.data["nurses"]), 6)
+        self.assertTrue(all(row["organizations"] for row in response.data["nurses"]))
+        sql_queries = [query["sql"] for query in captured
+                       if not query["sql"].startswith(("SAVEPOINT", "RELEASE SAVEPOINT"))]
+        self.assertLessEqual(len(sql_queries), 2, sql_queries)

@@ -1,7 +1,7 @@
 from datetime import timedelta
 
 from django.db import IntegrityError, transaction
-from django.db.models import Avg, Count, ExpressionWrapper, F, FloatField, Q, Value
+from django.db.models import Avg, Count, ExpressionWrapper, F, FloatField, Prefetch, Q, Value
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.cache import never_cache
@@ -32,7 +32,7 @@ def _story_visible(story_id):
     return visible_healthcare_stories(HealthcareStory.objects.filter(pk=story_id)).first()
 
 
-def _public_story_row(story, user=None):
+def _public_story_row(story, user=None, liked_ids=None, bookmarked_ids=None):
     author_profile_id = None
     if story.author_id:
         try:
@@ -51,8 +51,8 @@ def _public_story_row(story, user=None):
                     "name": story.author.get_full_name() or story.author.username, "role": story.author.role} if story.author_id else None),
         "published_at": story.published_at,
         "likes": story.community_like_count, "comments": story.community_comment_count,
-        "liked": bool(user and CommunityReaction.objects.filter(story=story, user=user).exists()),
-        "bookmarked": bool(user and CommunityBookmark.objects.filter(story=story, user=user).exists()),
+        "liked": story.pk in liked_ids if liked_ids is not None else bool(user and CommunityReaction.objects.filter(story=story, user=user).exists()),
+        "bookmarked": story.pk in bookmarked_ids if bookmarked_ids is not None else bool(user and CommunityBookmark.objects.filter(story=story, user=user).exists()),
     }
 
 
@@ -96,9 +96,12 @@ def community_feed(request):
     if auth_error:
         return auth_error
     rows = list(stories[(page - 1) * size:page * size])
+    story_ids = [row.pk for row in rows]
+    liked_ids = set(CommunityReaction.objects.filter(user=actor, story_id__in=story_ids).values_list("story_id", flat=True)) if actor else set()
+    bookmarked_ids = set(CommunityBookmark.objects.filter(user=actor, story_id__in=story_ids).values_list("story_id", flat=True)) if actor else set()
     return Response({"count": count, "page": page, "page_size": size,
                      "has_next": page * size < count, "has_previous": page > 1,
-                     "results": [_public_story_row(row, actor) for row in rows]})
+                     "results": [_public_story_row(row, actor, liked_ids, bookmarked_ids) for row in rows]})
 
 
 @api_view(["GET", "POST"])
@@ -509,12 +512,17 @@ def public_nurses(request):
     rows = NurseProfile.objects.filter(is_verified=True, public_profile_visible=True, user__is_active=True,
         user__role=User.Role.NURSE, user__organization_memberships__is_active=True,
         user__organization_memberships__role=OrganizationMembership.MembershipRole.NURSE,
-        user__organization_memberships__organization__verification_status=Organization.VerificationStatus.APPROVED).select_related("user").distinct()
+        user__organization_memberships__organization__verification_status=Organization.VerificationStatus.APPROVED).select_related("user").prefetch_related(Prefetch(
+            "user__organization_memberships",
+            queryset=OrganizationMembership.objects.filter(is_active=True, role=OrganizationMembership.MembershipRole.NURSE,
+                organization__verification_status=Organization.VerificationStatus.APPROVED).select_related("organization"),
+            to_attr="public_nurse_memberships",
+        )).distinct()
     data = [{"id": n.pk, "name": n.user.get_full_name() or n.user.username, "qualification": n.qualification,
              "experience_years": n.experience_years,
              "specialties": [],
-             "organizations": list(n.user.organization_memberships.filter(is_active=True, role=OrganizationMembership.MembershipRole.NURSE,
-                 organization__verification_status=Organization.VerificationStatus.APPROVED).values("organization_id", "organization__name"))}
+             "organizations": [{"organization_id": membership.organization_id, "organization__name": membership.organization.name}
+                 for membership in n.user.public_nurse_memberships]}
             for n in rows[:100]]
     return Response({"nurses": data})
 
